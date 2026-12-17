@@ -1205,8 +1205,11 @@ class WindowsBackend(DesktopBackend):
         t = target.strip()
         if not t:
             return False
-        # URI schemes (ms-settings:, obsidian://, etc.) or direct paths
-        if "://" in t or t.startswith(("ms-settings:", "ms-screenclip:", "shell:")) or os.path.exists(t):
+        # Pure URI schemes (ms-settings:, https://..., obsidian://...) or direct existing file paths
+        is_pure_uri = (" " not in t) and (
+            "://" in t or t.startswith(("ms-settings:", "ms-screenclip:", "shell:"))
+        )
+        if is_pure_uri or os.path.exists(t):
             try:
                 os.startfile(t)  # type: ignore[attr-defined]
                 return True
