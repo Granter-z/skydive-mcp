@@ -197,10 +197,13 @@ def _catmull_rom_points(pts: list[tuple[float, float]], samples_per_seg: int = 8
 # ---- High-Beauty Pillow Renderers ----
 
 
-def render_glow_border_frame(width: int, height: int, phase: float = 0.0) -> Image.Image:
-    """Render an Apple-Intelligence / Skydive-style animated rainbow neon glow around monitor edges."""
-    sw = max(320, width // 4)
-    sh = max(180, height // 4)
+BORDER_STRIP_PX = 24
+BORDER_ANIM_FRAMES = 24
+BORDER_ANIM_INTERVAL_MS = 220
+
+
+def _render_glow_border_half(sw: int, sh: int, phase: float = 0.0) -> Image.Image:
+    """Render a slim, calm Skydive/Apple-Intelligence ambient aura along the screen edge at 1/2 res."""
     small = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     draw = ImageDraw.Draw(small)
 
@@ -226,43 +229,74 @@ def render_glow_border_frame(width: int, height: int, phase: float = 0.0) -> Ima
             int(c0[2] + (c1[2] - c0[2]) * frac),
         )
 
-    # Draw segmented rainbow perimeter (fast: ~90 segments around edge)
-    segs_x = 32
-    segs_y = 18
+    # Whisper-thin 2px full-res outer edge (1px at half-res) + smooth segmented gradient
+    segs_x = 48
+    segs_y = 28
     perim = 2 * (sw + sh)
-    bw = 5
+    rim_a = 205
 
-    # Top edge
+    # Top edge (y = 0)
     for i in range(segs_x):
         x0 = int(i * sw / segs_x)
-        x1 = int((i + 1) * sw / segs_x) + 1
-        col = (*sample_color(x0 / perim), 245)
-        draw.rectangle((x0, 0, x1, bw), fill=col)
-    # Right edge
+        x1 = int((i + 1) * sw / segs_x)
+        draw.line((x0, 0, x1, 0), fill=(*sample_color(x0 / perim), rim_a), width=2)
+    # Right edge (x = sw - 1)
     for i in range(segs_y):
         y0 = int(i * sh / segs_y)
-        y1 = int((i + 1) * sh / segs_y) + 1
-        col = (*sample_color((sw + y0) / perim), 245)
-        draw.rectangle((sw - bw - 1, y0, sw - 1, y1), fill=col)
-    # Bottom edge
+        y1 = int((i + 1) * sh / segs_y)
+        draw.line((sw - 1, y0, sw - 1, y1), fill=(*sample_color((sw + y0) / perim), rim_a), width=2)
+    # Bottom edge (y = sh - 1)
     for i in range(segs_x):
         x0 = int(i * sw / segs_x)
-        x1 = int((i + 1) * sw / segs_x) + 1
-        col = (*sample_color((sw + sh + (sw - x0)) / perim), 245)
-        draw.rectangle((x0, sh - bw - 1, x1, sh - 1), fill=col)
-    # Left edge
+        x1 = int((i + 1) * sw / segs_x)
+        draw.line((x0, sh - 1, x1, sh - 1), fill=(*sample_color((sw + sh + (sw - x0)) / perim), rim_a), width=2)
+    # Left edge (x = 0)
     for i in range(segs_y):
         y0 = int(i * sh / segs_y)
-        y1 = int((i + 1) * sh / segs_y) + 1
-        col = (*sample_color((2 * sw + sh + (sh - y0)) / perim), 245)
-        draw.rectangle((0, y0, bw, y1), fill=col)
+        y1 = int((i + 1) * sh / segs_y)
+        draw.line((0, y0, 0, y1), fill=(*sample_color((2 * sw + sh + (sh - y0)) / perim), rim_a), width=2)
 
-    # Soft luminous inward bloom + crisp outer rim
-    glow = small.filter(ImageFilter.GaussianBlur(radius=6.5))
-    glow2 = small.filter(ImageFilter.GaussianBlur(radius=2.2))
-    combined = Image.alpha_composite(glow, glow2)
-    combined = Image.alpha_composite(combined, small)
-    return combined.resize((width, height), Image.Resampling.BILINEAR)
+    # Subtle inward bloom (~14-18px total visible width at full res; smoothly fades to 0 before 24px)
+    glow = small.filter(ImageFilter.GaussianBlur(radius=2.6))
+    # Soften bloom alpha slightly so the aura feels refined and non-intrusive
+    r_ch, g_ch, b_ch, a_ch = glow.split()
+    a_ch = a_ch.point(lambda v: int(v * 0.78))
+    glow = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
+    return Image.alpha_composite(glow, small)
+
+
+def render_glow_border_frame(width: int, height: int, phase: float = 0.0) -> Image.Image:
+    """Render full-screen slim glow border image (used for visual previews)."""
+    sw = max(320, width // 2)
+    sh = max(180, height // 2)
+    return _render_glow_border_half(sw, sh, phase).resize((width, height), Image.Resampling.BILINEAR)
+
+
+def render_glow_border_strips(
+    width: int, height: int, phase: float = 0.0, strip_px: int = BORDER_STRIP_PX
+) -> list[tuple[int, int, int, int, bytes]]:
+    """Render 4 non-overlapping slim edge strips (Top, Bottom, Left, Right) as premultiplied BGRA.
+
+    Uses ~19x less RAM and blits in <1ms so 24 silky-smooth frames flow gently without any strobe effect.
+    Returns list of (rel_x, rel_y, w, h, bgra_bytes).
+    """
+    sw = max(320, width // 2)
+    sh = max(180, height // 2)
+    th = max(6, strip_px // 2)
+    half = _render_glow_border_half(sw, sh, phase)
+
+    inner_h = max(1, height - 2 * strip_px)
+    top_img = half.crop((0, 0, sw, th)).resize((width, strip_px), Image.Resampling.BILINEAR)
+    bot_img = half.crop((0, sh - th, sw, sh)).resize((width, strip_px), Image.Resampling.BILINEAR)
+    left_img = half.crop((0, th, th, sh - th)).resize((strip_px, inner_h), Image.Resampling.BILINEAR)
+    right_img = half.crop((sw - th, th, sw, sh - th)).resize((strip_px, inner_h), Image.Resampling.BILINEAR)
+
+    return [
+        (0, 0, width, strip_px, _pil_to_premul_bgra(top_img)),
+        (0, height - strip_px, width, strip_px, _pil_to_premul_bgra(bot_img)),
+        (0, strip_px, strip_px, inner_h, _pil_to_premul_bgra(left_img)),
+        (width - strip_px, strip_px, strip_px, inner_h, _pil_to_premul_bgra(right_img)),
+    ]
 
 
 def render_skydive_badge(status_text: str, accent: str = "cyan", pulse_phase: float = 0.0) -> Image.Image:
@@ -759,7 +793,7 @@ class WindowsHudManager:
 
         # Win32 window handles (owned by UI thread)
         self._ctrl_hwnd: int = 0
-        self._border_hwnd: int = 0
+        self._border_hwnds: list[int] = []  # [top, bottom, left, right] slim 24px strips
         self._badge_hwnd: int = 0
         self._draw_hwnd: int = 0
         self._sub_hwnd: int = 0
@@ -775,7 +809,7 @@ class WindowsHudManager:
         self._ind_status: str = "SkyDive 运行中"
         self._ind_accent: str = "cyan"
         self._ind_expire: float = 0.0
-        self._border_frames: list[tuple[int, int, bytes]] = []
+        self._border_frames: list[list[tuple[int, int, int, int, bytes]]] = []
         self._anim_idx: int = 0
         self._dirty_ind: bool = False
 
@@ -1149,11 +1183,26 @@ class WindowsHudManager:
         mx, my, mw, mh = self._primary_monitor_geo()
         self._mon_geo = (mx, my, mw, mh)
 
-        # Pre-render 6 rotating rainbow border frames ONCE (~50ms total) for zero-CPU smooth shimmer!
+        # Pre-render 24 silky-smooth slim edge-strip frames (~17MB total, <1ms blit, ~5.3s gentle cycle)
         self._border_frames = [
-            (mw, mh, _pil_to_premul_bgra(render_glow_border_frame(mw, mh, i / 6.0)))
-            for i in range(6)
+            render_glow_border_strips(mw, mh, i / float(BORDER_ANIM_FRAMES))
+            for i in range(BORDER_ANIM_FRAMES)
         ]
+
+        def _blit_border_frame(idx: int, *, show: bool = False) -> None:
+            if not self._border_frames or len(self._border_hwnds) != 4:
+                return
+            strips = self._border_frames[idx % len(self._border_frames)]
+            for hwnd_b, (rx, ry, sw_b, sh_b, bgra) in zip(self._border_hwnds, strips):
+                if hwnd_b:
+                    self._blit_layered(hwnd_b, mx + rx, my + ry, sw_b, sh_b, bgra)
+                    if show:
+                        u.ShowWindow(hwnd_b, SW_SHOWNOACTIVATE)
+
+        def _hide_border() -> None:
+            for hwnd_b in self._border_hwnds:
+                if hwnd_b:
+                    u.ShowWindow(hwnd_b, SW_HIDE)
 
         def _sync_all() -> None:
             now = time.monotonic()
@@ -1185,16 +1234,14 @@ class WindowsHudManager:
             if d_ind:
                 if ind_active and ind_style != "off":
                     if ind_style in ("both", "border") and self._border_frames:
-                        fw, fh, bgra = self._border_frames[self._anim_idx % len(self._border_frames)]
-                        self._blit_layered(self._border_hwnd, mx, my, fw, fh, bgra)
-                        u.ShowWindow(self._border_hwnd, SW_SHOWNOACTIVATE)
-                        u.SetTimer(self._ctrl_hwnd, TIMER_BORDER_ANIM, 110, None)
+                        _blit_border_frame(self._anim_idx, show=True)
+                        u.SetTimer(self._ctrl_hwnd, TIMER_BORDER_ANIM, BORDER_ANIM_INTERVAL_MS, None)
                     else:
                         u.KillTimer(self._ctrl_hwnd, TIMER_BORDER_ANIM)
-                        u.ShowWindow(self._border_hwnd, SW_HIDE)
+                        _hide_border()
 
                     if ind_style in ("both", "badge"):
-                        badge_img = render_skydive_badge(ind_status, ind_accent, (self._anim_idx % 6) / 6.0)
+                        badge_img = render_skydive_badge(ind_status, ind_accent, (self._anim_idx % BORDER_ANIM_FRAMES) / float(BORDER_ANIM_FRAMES))
                         bx = mx + (mw - badge_img.width) // 2
                         by = my + 6
                         self._blit_layered(self._badge_hwnd, bx, by, badge_img.width, badge_img.height, _pil_to_premul_bgra(badge_img))
@@ -1210,7 +1257,7 @@ class WindowsHudManager:
                 else:
                     u.KillTimer(self._ctrl_hwnd, TIMER_BORDER_ANIM)
                     u.KillTimer(self._ctrl_hwnd, TIMER_IND_HIDE)
-                    u.ShowWindow(self._border_hwnd, SW_HIDE)
+                    _hide_border()
                     u.ShowWindow(self._badge_hwnd, SW_HIDE)
 
             if d_draw:
@@ -1267,8 +1314,7 @@ class WindowsHudManager:
                         style = self._ind_style
                     if active and style in ("both", "border") and self._border_frames:
                         self._anim_idx = (self._anim_idx + 1) % len(self._border_frames)
-                        fw, fh, bgra = self._border_frames[self._anim_idx]
-                        self._blit_layered(self._border_hwnd, mx, my, fw, fh, bgra)
+                        _blit_border_frame(self._anim_idx, show=False)
                     else:
                         u.KillTimer(self._ctrl_hwnd, TIMER_BORDER_ANIM)
                     return 0
@@ -1324,7 +1370,12 @@ class WindowsHudManager:
             return h
 
         self._ctrl_hwnd = _make_win("SkyDiveHudCtrl")
-        self._border_hwnd = _make_win("SkyDiveHudBorder")
+        self._border_hwnds = [
+            _make_win("SkyDiveHudBorderTop"),
+            _make_win("SkyDiveHudBorderBottom"),
+            _make_win("SkyDiveHudBorderLeft"),
+            _make_win("SkyDiveHudBorderRight"),
+        ]
         self._badge_hwnd = _make_win("SkyDiveHudBadge")
         self._draw_hwnd = _make_win("SkyDiveHudDraw")
         self._sub_hwnd = _make_win("SkyDiveHudSubtitle")
