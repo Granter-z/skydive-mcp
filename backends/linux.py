@@ -1,4 +1,4 @@
-"""Native Linux (X11 + GTK3/mss + xdotool + wmctrl + xclip + AT-SPI2) desktop backend."""
+"""Native Linux (X11 + GTK3/mss + xdotool + wmctrl + xclip + AT-SPI2) Sky-class desktop backend."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from . import capture_region_jpeg_mss
-from .base import DesktopBackend, MonitorInfo, WindowInfo, is_skydive_window
+from .base import DesktopBackend, MonitorInfo, UIElementInfo, WindowInfo, is_skydive_window
 
 _SKIP_CLASSES = ("budgie-panel", "plank", "nemo-desktop", "showtime_desktop")
 
@@ -43,13 +43,24 @@ _LINUX_FOLDER_MAP: dict[str, tuple[str, str]] = {
     "桌面目录": ("~/Desktop", "已打开桌面目录"),
 }
 
+_MOD_XDOTOOL: dict[str, str] = {
+    "ctrl": "Control_L",
+    "control": "Control_L",
+    "alt": "Alt_L",
+    "shift": "Shift_L",
+    "super": "Super_L",
+    "meta": "Super_L",
+    "win": "Super_L",
+}
+
 
 class LinuxBackend(DesktopBackend):
-    """Linux X11 backend preserving full SkyDive native speed, with mss fallback if PyGObject is absent."""
+    """Linux X11 Sky-class backend with full GTK3/xdotool/wmctrl/AT-SPI2 and mss fallback."""
 
     platform_name = "linux"
 
     def __init__(self) -> None:
+        super().__init__()
         os.environ.setdefault("DISPLAY", ":0")
         self._gdk: Any = None
         try:
@@ -201,9 +212,19 @@ class LinuxBackend(DesktopBackend):
         monitor: int | None = None,
         max_width: int = 1280,
         quality: int = 75,
+        *,
+        window_id: str | None = None,
+        draw_cursor: bool = False,
     ) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
-        gx, gy, gw, gh = self.get_monitor_geo(monitor)
-        if self._gdk is not None:
+        if window_id:
+            ready = self.ensure_window_ready(window_id)
+            if ready is None:
+                raise RuntimeError(f"无法获取目标窗口区域: {window_id}")
+            _, gx, gy, gw, gh = ready
+        else:
+            gx, gy, gw, gh = self.get_monitor_geo(monitor)
+
+        if self._gdk is not None and not draw_cursor:
             root = self._gdk.get_default_root_window()
             if root is not None:
                 pb = self._gdk.pixbuf_get_from_window(root, gx, gy, gw, gh)
@@ -219,7 +240,10 @@ class LinuxBackend(DesktopBackend):
                     if ok:
                         return bytes(jpg), (gx, gy, gw, gh), (w2, h2)
 
-        jpg, img_size = capture_region_jpeg_mss(gx, gy, gw, gh, max_width=max_width, quality=quality)
+        cursor = self.get_mouse_position() if draw_cursor else None
+        jpg, img_size = capture_region_jpeg_mss(
+            gx, gy, gw, gh, max_width=max_width, quality=quality, cursor_pos=cursor
+        )
         return jpg, (gx, gy, gw, gh), img_size
 
     # ---- Windows ----
@@ -245,16 +269,16 @@ class LinuxBackend(DesktopBackend):
             pass
 
         try:
-            out = subprocess.check_output(["wmctrl", "-lx"], text=True, stderr=subprocess.DEVNULL, timeout=0.6)
+            out = subprocess.check_output(["wmctrl", "-lxp"], text=True, stderr=subprocess.DEVNULL, timeout=0.6)
         except Exception:
             return []
 
         wins: list[WindowInfo] = []
         for line in out.splitlines():
-            parts = line.split(None, 4)
-            if len(parts) < 5:
+            parts = line.split(None, 5)
+            if len(parts) < 6:
                 continue
-            wid, _desk, wclass, _host, title = parts
+            wid, _desk, pid_s, wclass, _host, title = parts
             wl = wclass.lower()
             if is_skydive_window(wl, title) or any(sc in wl for sc in _SKIP_CLASSES):
                 continue
@@ -263,7 +287,11 @@ class LinuxBackend(DesktopBackend):
                 is_active = active_int is not None and int(wid, 16) == active_int
             except ValueError:
                 is_active = False
-            wins.append(WindowInfo(id=wid, wm_class=wl, title=title, rect=rect, is_active=is_active))
+            try:
+                pid = int(pid_s)
+            except ValueError:
+                pid = 0
+            wins.append(WindowInfo(id=wid, wm_class=wl, title=title, rect=rect, is_active=is_active, pid=pid))
         return wins
 
     def get_top_target_window(self) -> tuple[str, int, int, int, int] | None:
@@ -354,6 +382,27 @@ class LinuxBackend(DesktopBackend):
     def minimize_window(self, wid: str) -> bool:
         return self._run_xdotool("windowminimize", wid)
 
+    def close_window_by_id(self, wid: str) -> bool:
+        try:
+            res = subprocess.run(["wmctrl", "-ic", wid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+        return self._run_xdotool("windowclose", wid)
+
+    def move_resize_window(self, wid: str, x: int, y: int, width: int, height: int) -> bool:
+        try:
+            res = subprocess.run(
+                ["wmctrl", "-ir", wid, "-e", f"0,{int(x)},{int(y)},{int(width)},{int(height)}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+
     # ---- Mouse ----
 
     def get_mouse_position(self) -> tuple[int, int] | None:
@@ -376,17 +425,66 @@ class LinuxBackend(DesktopBackend):
     def move_mouse(self, x: int, y: int) -> bool:
         return self._run_xdotool("mousemove", str(int(x)), str(int(y)))
 
-    def click(self, x: int, y: int, button: str = "left") -> bool:
+    def click(
+        self,
+        x: int,
+        y: int,
+        button: str = "left",
+        modifiers: list[str] | None = None,
+    ) -> bool:
         if not self.move_mouse(x, y):
             return False
+        if button == "hover":
+            return True
         time.sleep(0.02)
-        if button == "left":
-            return self._run_xdotool("click", "1")
-        if button == "double":
-            return self._run_xdotool("click", "--repeat", "2", "--delay", "60", "1")
-        if button == "right":
-            return self._run_xdotool("click", "3")
-        return False
+
+        mod_keys = [_MOD_XDOTOOL[m.lower()] for m in (modifiers or []) if m.lower() in _MOD_XDOTOOL]
+        for mk in mod_keys:
+            self._run_xdotool("keydown", mk)
+        try:
+            if button == "left":
+                return self._run_xdotool("click", "1")
+            if button == "double":
+                return self._run_xdotool("click", "--repeat", "2", "--delay", "60", "1")
+            if button == "right":
+                return self._run_xdotool("click", "3")
+            if button == "middle":
+                return self._run_xdotool("click", "2")
+            return False
+        finally:
+            for mk in reversed(mod_keys):
+                self._run_xdotool("keyup", mk)
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        button: str = "left",
+        duration_ms: int = 300,
+        steps: int = 24,
+    ) -> bool:
+        btn = "3" if button == "right" else "1"
+        if not self.move_mouse(x1, y1):
+            return False
+        time.sleep(0.03)
+        if not self._run_xdotool("mousedown", btn):
+            return False
+        n_steps = max(2, min(120, int(steps)))
+        step_delay = max(0.004, (max(40, int(duration_ms)) / 1000.0) / n_steps)
+        try:
+            for i in range(1, n_steps + 1):
+                t = i / float(n_steps)
+                eased = t * t * (3.0 - 2.0 * t)
+                cx = int(round(x1 + (x2 - x1) * eased))
+                cy = int(round(y1 + (y2 - y1) * eased))
+                self.move_mouse(cx, cy)
+                time.sleep(step_delay)
+            time.sleep(0.02)
+        finally:
+            self._run_xdotool("mouseup", btn)
+        return True
 
     def scroll(
         self,
@@ -400,53 +498,89 @@ class LinuxBackend(DesktopBackend):
             time.sleep(0.02)
         else:
             self.ensure_pointer_in_target_window()
-        btn = "5" if direction == "down" else "4"
+        btn_map = {"down": "5", "up": "4", "left": "6", "right": "7"}
+        btn = btn_map.get(direction)
+        if not btn:
+            return False
         return self._run_xdotool("click", "--repeat", str(max(1, steps)), "--delay", "18", btn)
 
-    # ---- Keyboard & Text ----
+    # ---- Keyboard, Clipboard & Text ----
 
     def send_key(self, combo: str) -> bool:
         return self._run_xdotool("key", "--clearmodifiers", combo)
 
-    def type_text(self, text: str) -> bool:
-        self.ensure_target_window_focused()
-        clip_cmd = ["xclip", "-selection", "clipboard"] if shutil.which("xclip") else ["xsel", "--clipboard", "--input"]
+    def get_clipboard(self) -> str:
+        cmd = ["xclip", "-selection", "clipboard", "-o"] if shutil.which("xclip") else ["xsel", "--clipboard", "--output"]
         try:
-            proc = subprocess.Popen(
-                clip_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+        except Exception:
+            return ""
+
+    def set_clipboard(self, text: str) -> bool:
+        cmd = ["xclip", "-selection", "clipboard"] if shutil.which("xclip") else ["xsel", "--clipboard", "--input"]
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 proc.communicate(input=text.encode("utf-8"), timeout=1.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.communicate()
+            return True
         except Exception:
             return False
 
+    def type_text(
+        self,
+        text: str,
+        *,
+        mode: str = "auto",
+        preserve_clipboard: bool = True,
+    ) -> bool:
+        self.ensure_target_window_focused()
+        if mode == "keystroke":
+            return self._run_xdotool("type", "--clearmodifiers", "--delay", "12", text, timeout=10.0)
+
+        prev_clip = self.get_clipboard() if preserve_clipboard else None
+        if not self.set_clipboard(text):
+            return self._run_xdotool("type", "--clearmodifiers", "--delay", "12", text, timeout=10.0)
         wclass = self._active_window_class()
         is_term = any(t in wclass for t in ("terminal", "tilix", "kitty", "alacritty", "konsole", "xterm", "wezterm"))
         combo = "ctrl+shift+v" if is_term else "ctrl+v"
         time.sleep(0.03)
-        return self._run_xdotool("key", "--clearmodifiers", combo, timeout=1.0)
+        ok = self._run_xdotool("key", "--clearmodifiers", combo, timeout=1.0)
+        if preserve_clipboard and prev_clip is not None:
+            time.sleep(0.08)
+            self.set_clipboard(prev_clip)
+        return ok
 
-    # ---- AT-SPI2 ----
+    # ---- AT-SPI2 Semantic Inspection & Clicking ----
 
-    def click_element_by_name(self, name: str) -> str | None:
-        target = name.strip().lower()
-        if not target or len(target) > 16:
-            return None
+    def inspect_elements(
+        self,
+        *,
+        window_id: str | None = None,
+        max_elements: int = 120,
+        include_text: bool = False,
+        query: str = "",
+    ) -> tuple[WindowInfo | None, list[UIElementInfo]]:
+        if window_id:
+            self.ensure_window_ready(window_id)
         try:
             import gi
 
             gi.require_version("Atspi", "2.0")
             from gi.repository import Atspi
+        except Exception:
+            return (None, [])
 
+        gx, gy, gw, gh = self.get_monitor_geo(None)
+        q_low = query.strip().lower()
+        results: list[UIElementInfo] = []
+
+        try:
             desktop = Atspi.get_desktop(0)
             if desktop is None:
-                return None
+                return (None, [])
 
             active_win = None
             for i in range(desktop.get_child_count()):
@@ -468,55 +602,73 @@ class LinuxBackend(DesktopBackend):
                     break
 
             if active_win is None:
-                return None
+                return (None, [])
 
-            clickable_roles = {
-                Atspi.Role.PUSH_BUTTON,
-                Atspi.Role.TOGGLE_BUTTON,
-                Atspi.Role.MENU_ITEM,
-                Atspi.Role.PAGE_TAB,
-                Atspi.Role.LINK,
-                Atspi.Role.CHECK_BOX,
-                Atspi.Role.RADIO_BUTTON,
+            interactive_roles = {
+                Atspi.Role.PUSH_BUTTON, Atspi.Role.TOGGLE_BUTTON, Atspi.Role.MENU_ITEM,
+                Atspi.Role.PAGE_TAB, Atspi.Role.LINK, Atspi.Role.CHECK_BOX,
+                Atspi.Role.RADIO_BUTTON, Atspi.Role.ENTRY, Atspi.Role.PASSWORD_TEXT,
+                Atspi.Role.COMBO_BOX, Atspi.Role.SLIDER, Atspi.Role.LIST_ITEM,
+                Atspi.Role.TREE_ITEM, Atspi.Role.SPIN_BUTTON,
             }
+            if include_text:
+                interactive_roles.add(Atspi.Role.LABEL)
+
             queue = [active_win]
             visited = 0
-            best: tuple[str, int, int] | None = None
-            while queue and visited < 260:
+            while queue and visited < 1500 and len(results) < max_elements:
                 node = queue.pop(0)
                 visited += 1
                 try:
-                    role = node.get_role()
-                    elem_name = (node.get_name() or "").strip()
-                    if elem_name and role in clickable_roles:
-                        low = elem_name.lower()
-                        if low == target or target in low:
-                            st = node.get_state_set()
-                            if st and st.contains(Atspi.StateType.SHOWING) and st.contains(Atspi.StateType.VISIBLE):
-                                comp = node.get_component_iface()
-                                if comp:
-                                    ext = comp.get_extents(Atspi.CoordType.SCREEN)
-                                    if ext.width > 4 and ext.height > 4:
-                                        cx = int(ext.x + ext.width / 2)
-                                        cy = int(ext.y + ext.height / 2)
-                                        best = (elem_name, cx, cy)
-                                        if low == target:
-                                            break
-                    n_child = min(node.get_child_count(), 40)
+                    n_child = min(node.get_child_count(), 80)
                     for k in range(n_child):
                         ch = node.get_child_at_index(k)
                         if ch is not None:
                             queue.append(ch)
+
+                    role = node.get_role()
+                    if role not in interactive_roles:
+                        continue
+                    elem_name = (node.get_name() or "").strip()
+                    if not elem_name:
+                        continue
+                    if q_low and q_low not in elem_name.lower():
+                        continue
+                    st = node.get_state_set()
+                    if not (st and st.contains(Atspi.StateType.SHOWING) and st.contains(Atspi.StateType.VISIBLE)):
+                        continue
+                    comp = node.get_component_iface()
+                    if not comp:
+                        continue
+                    ext = comp.get_extents(Atspi.CoordType.SCREEN)
+                    if ext.width <= 4 or ext.height <= 4:
+                        continue
+                    cx = int(ext.x + ext.width / 2)
+                    cy = int(ext.y + ext.height / 2)
+                    nx = max(0, min(1000, int(round((cx - gx) * 1000.0 / max(1, gw)))))
+                    ny = max(0, min(1000, int(round((cy - gy) * 1000.0 / max(1, gh)))))
+                    ref_id = f"e{len(results) + 1}"
+                    results.append(
+                        UIElementInfo(
+                            ref=ref_id,
+                            name=elem_name,
+                            role=node.get_role_name() or "Control",
+                            rect=(int(ext.x), int(ext.y), int(ext.width), int(ext.height)),
+                            norm_center=(nx, ny),
+                        )
+                    )
                 except Exception:
                     continue
-
-            if best:
-                matched_name, cx, cy = best
-                if self.click(cx, cy, "left"):
-                    return matched_name
         except Exception:
-            return None
-        return None
+            pass
+
+        for e in results:
+            self._last_inspect_refs[e.ref] = e
+        return (None, results)
+
+    def click_element_by_name(self, name: str) -> str | None:
+        res = self.interact_element(name=name, action="click")
+        return str(res["element"]) if res else None
 
     # ---- Apps / URLs / Folders / Media / Terminal ----
 
@@ -540,6 +692,16 @@ class LinuxBackend(DesktopBackend):
         if fm == "nemo":
             self.activate_window_matching(("nemo.nemo", "主目录"))
         return msg
+
+    def launch_app(self, target: str) -> bool:
+        t = target.strip()
+        if not t:
+            return False
+        if t.endswith(".desktop") and shutil.which("gtk-launch"):
+            return self._run_bg(["gtk-launch", t])
+        if "://" in t or os.path.exists(t):
+            return self._run_bg(["xdg-open", t])
+        return self._run_bg(shlex.split(t))
 
     def open_or_focus_app(self, alias: str) -> str | None:
         for aliases, wm_keys, launch_cmd in _LINUX_APP_CATALOG:

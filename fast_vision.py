@@ -1,10 +1,11 @@
 """Cross-platform streaming line-by-line visual desktop executor with 0-1000 normalized coordinates.
 
-Replaces fragile JSON output with an unbreakable one-command-per-line SSE stream:
+Supports one-command-per-line SSE streaming:
 - click X Y / double X Y / right X Y   (0..1000 normalized -> active monitor desktop pixels)
+- drag X1 Y1 X2 Y2                     (smooth interpolated mouse drag)
 - key COMBO
 - type TEXT
-- scroll DY [X Y]
+- scroll down|up|left|right N [X Y]
 - url https://...
 - wait MS
 - confirm REASON
@@ -14,7 +15,7 @@ Replaces fragile JSON output with an unbreakable one-command-per-line SSE stream
 Supports configurable OpenAI-compatible Vision endpoints via environment variables:
 - SKYDIVE_API_URL (default: http://127.0.0.1:3425/v1/chat/completions)
 - SKYDIVE_API_KEY (optional Bearer token)
-- SKYDIVE_VISION_MODEL (optional default model override)
+- SKYDIVE_VISION_MODEL (optional default model override; auto-discovers from /v1/models on HTTP 404)
 """
 
 from __future__ import annotations
@@ -39,6 +40,26 @@ VISION_MODELS: dict[str, str] = {
     "mimo": "auto/mimo-v2.6-pro",
     "neon": "google/models/gemini-4-neon",
 }
+
+_DISCOVERED_MODEL_CACHE: dict[str, list[str]] = {}
+
+_VISION_MODEL_PREFERENCE = (
+    "gemini-4-hydrogen",
+    "gemini",
+    "grok-4.7-build-fast",
+    "grok-4",
+    "gpt-4o-mini",
+    "gpt-4o",
+    "gpt-5",
+    "claude-sonnet",
+    "claude-fable",
+    "claude-opus",
+    "qwen",
+    "vl",
+    "vision",
+    "fast",
+    "flash",
+)
 
 _DANGEROUS_HINTS = ("删除", "清空", "格式化", "付款", "支付", "转账", "确认购买", "注销", "卸载")
 _XML_BLOCK_RE = re.compile(r"<(?:tool_call|thought|function|parameter)[^>]*>.*?</(?:tool_call|thought|function|parameter)>|<[^>]+>", re.S)
@@ -90,14 +111,12 @@ class VisionPlan:
 
 
 def _clean_say(text: str) -> str:
-    """Strip any stray XML / markdown fence / quotes from spoken text."""
     s = _XML_BLOCK_RE.sub("", text)
     s = s.replace("```", "").strip().strip('"\'“”')
     return s
 
 
 def _normalize_key_combo(act_or_raw: dict[str, Any] | str) -> str:
-    """Normalize combo/key/keys fields or string into canonical key specification."""
     if isinstance(act_or_raw, str):
         raw: Any = act_or_raw
     else:
@@ -117,13 +136,53 @@ def _normalize_key_combo(act_or_raw: dict[str, Any] | str) -> str:
     return "+".join(normed)
 
 
+def _discover_vision_models(api_url: str, headers: dict[str, str]) -> list[str]:
+    """Query OpenAI-compatible GET /v1/models and return ranked vision-capable model candidates."""
+    cached = _DISCOVERED_MODEL_CACHE.get(api_url)
+    if cached:
+        return list(cached)
+
+    if "/chat/completions" in api_url:
+        models_url = api_url.replace("/chat/completions", "/models")
+    else:
+        models_url = api_url.rstrip("/") + "/models"
+
+    req_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+    try:
+        req = urllib.request.Request(models_url, headers=req_headers)
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return []
+        ids = [str(m.get("id", "")).strip() for m in items if isinstance(m, dict) and m.get("id")]
+        direct_ids = [i for i in ids if not i.startswith("group/")]
+        pool = direct_ids or ids
+        ranked: list[str] = []
+        for kw in _VISION_MODEL_PREFERENCE:
+            for mid in pool:
+                if kw in mid.lower() and mid not in ranked:
+                    ranked.append(mid)
+        for mid in pool:
+            if mid not in ranked:
+                ranked.append(mid)
+        if ranked:
+            _DISCOVERED_MODEL_CACHE[api_url] = ranked
+        return ranked
+    except Exception:
+        return []
+
+
+def _discover_vision_model(api_url: str, headers: dict[str, str]) -> str | None:
+    models = _discover_vision_models(api_url, headers)
+    return models[0] if models else None
+
+
 def capture_active_monitor_jpeg(max_width: int = 1280, quality: int = 72) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
-    """Capture the monitor containing the top target window (fallback: pointer / primary)."""
     return get_backend().capture_monitor_jpeg(monitor=None, max_width=max_width, quality=quality)
 
 
 def _parse_command_line(line: str) -> tuple[str, dict[str, Any]] | None:
-    """Parse one streamed command line into (kind, payload) or None."""
     s = _XML_BLOCK_RE.sub("", line).strip()
     if not s or s.startswith("```") or s.startswith("#"):
         return None
@@ -142,6 +201,21 @@ def _parse_command_line(line: str) -> tuple[str, dict[str, Any]] | None:
             return ("action", {"op": op, "x": int(round(float(nums[0]))), "y": int(round(float(nums[1])))})
         return None
 
+    if verb == "drag":
+        nums = re.findall(r"-?\d+(?:\.\d+)?", rest)
+        if len(nums) >= 4:
+            return (
+                "action",
+                {
+                    "op": "drag",
+                    "x1": int(round(float(nums[0]))),
+                    "y1": int(round(float(nums[1]))),
+                    "x2": int(round(float(nums[2]))),
+                    "y2": int(round(float(nums[3]))),
+                },
+            )
+        return None
+
     if verb in ("key", "hotkey", "press") and rest:
         return ("action", {"op": "key", "combo": rest})
 
@@ -153,18 +227,15 @@ def _parse_command_line(line: str) -> tuple[str, dict[str, Any]] | None:
 
     if verb == "scroll":
         tokens = rest.lower().split()
-        sign = 1
-        if tokens and tokens[0] in ("down", "up"):
-            sign = 1 if tokens[0] == "down" else -1
-            rest_nums = " ".join(tokens[1:])
-        else:
-            rest_nums = rest
+        direction_hint = tokens[0] if (tokens and tokens[0] in ("down", "up", "left", "right")) else ""
+        rest_nums = " ".join(tokens[1:]) if direction_hint else rest
         nums = re.findall(r"-?\d+", rest_nums)
         if nums:
-            dy = int(nums[0])
-            if tokens and tokens[0] in ("down", "up"):
-                dy = sign * abs(dy)
-            act: dict[str, Any] = {"op": "scroll", "dy": dy}
+            n0 = int(nums[0])
+            if direction_hint:
+                act: dict[str, Any] = {"op": "scroll", "direction": direction_hint, "steps": max(1, abs(n0))}
+            else:
+                act = {"op": "scroll", "direction": "down" if n0 >= 0 else "up", "steps": max(1, abs(n0))}
             if len(nums) >= 3:
                 act["x"] = int(nums[1])
                 act["y"] = int(nums[2])
@@ -202,38 +273,43 @@ def _execute_one(
     geo: tuple[int, int, int, int],
     img_size: tuple[int, int],
 ) -> bool:
-    """Execute one single action dictionary immediately on the current OS. Returns True if acted."""
     backend = get_backend()
     gx, gy, gw, gh = geo
     iw, ih = img_size
 
-    def map_xy(a: dict[str, Any]) -> tuple[int, int]:
-        x = max(0, min(iw, int(a.get("x", iw // 2))))
-        y = max(0, min(ih, int(a.get("y", ih // 2))))
+    def map_pair(x_val: Any, y_val: Any) -> tuple[int, int]:
+        x = max(0, min(iw, int(x_val)))
+        y = max(0, min(ih, int(y_val)))
         sx = int(round(gx + x * (gw / float(iw))))
         sy = int(round(gy + y * (gh / float(ih))))
         return sx, sy
 
     op = str(act.get("op", "")).lower().strip()
     if op == "click":
-        sx, sy = map_xy(act)
+        sx, sy = map_pair(act.get("x", iw // 2), act.get("y", ih // 2))
         backend.click(sx, sy, "left")
         time.sleep(0.14)
         return True
     if op == "double_click":
-        sx, sy = map_xy(act)
+        sx, sy = map_pair(act.get("x", iw // 2), act.get("y", ih // 2))
         backend.click(sx, sy, "double")
         time.sleep(0.14)
         return True
     if op == "right_click":
-        sx, sy = map_xy(act)
+        sx, sy = map_pair(act.get("x", iw // 2), act.get("y", ih // 2))
         backend.click(sx, sy, "right")
+        time.sleep(0.12)
+        return True
+    if op == "drag":
+        sx1, sy1 = map_pair(act.get("x1", iw // 2), act.get("y1", ih // 2))
+        sx2, sy2 = map_pair(act.get("x2", iw // 2), act.get("y2", ih // 2))
+        backend.drag(sx1, sy1, sx2, sy2, button="left", duration_ms=320, steps=24)
         time.sleep(0.12)
         return True
     if op == "type":
         txt = str(act.get("text", ""))
         if txt:
-            backend.type_text(txt)
+            backend.type_text(txt, mode="auto")
             time.sleep(0.05)
             return True
     elif op == "key":
@@ -244,11 +320,10 @@ def _execute_one(
             time.sleep(0.05)
             return True
     elif op == "scroll":
-        dy = int(act.get("dy", 5))
-        direction = "down" if dy >= 0 else "up"
-        reps = max(1, min(15, abs(dy)))
+        direction = str(act.get("direction", "down"))
+        reps = max(1, min(15, int(act.get("steps", abs(int(act.get("dy", 5)))))))
         if "x" in act and "y" in act:
-            sx, sy = map_xy(act)
+            sx, sy = map_pair(act["x"], act["y"])
             backend.scroll(direction, steps=reps, x=sx, y=sy)
         else:
             backend.scroll(direction, steps=reps)
@@ -267,7 +342,6 @@ def _execute_one(
 
 
 def execute_actions(plan: VisionPlan, cancel_check: Callable[[], bool]) -> int:
-    """Execute a buffered/confirmed VisionPlan sequentially."""
     done = 0
     for act in plan.actions:
         if cancel_check():
@@ -293,11 +367,17 @@ def stream_and_execute_visual(
     on_delegate: Callable[[], None] | None = None,
     on_ignore: Callable[[], None] | None = None,
 ) -> tuple[str, int, str]:
-    """Stream commands line-by-line from an OpenAI-compatible Vision API and execute each action immediately."""
+    """Stream commands line-by-line from an OpenAI-compatible Vision API (with /v1/models auto-discovery)."""
     api_url = os.environ.get("SKYDIVE_API_URL", MAGPIE_CHAT_URL)
     api_key = os.environ.get("SKYDIVE_API_KEY", "").strip()
     model_override = os.environ.get("SKYDIVE_VISION_MODEL", "").strip()
-    model = model_override or VISION_MODELS.get(profile, VISION_MODELS["fast"])
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    cached_models = _DISCOVERED_MODEL_CACHE.get(api_url) or []
+    model = model_override or (cached_models[0] if cached_models else VISION_MODELS.get(profile, VISION_MODELS["fast"]))
     b64 = base64.b64encode(jpg_bytes).decode("ascii")
 
     if not allow_ignore:
@@ -313,7 +393,7 @@ def stream_and_execute_visual(
             "【首要判断 — 智能过滤旁白】：\n"
             "结合【当前屏幕画面】和【最近对话上下文】，判断刚听到的语音是不是对电脑助手说的：\n"
             "- 如果是跟旁边人聊天、接电话、背景音、无意义口头禅（与当前屏幕操作和助手任务无关），**只输出一行 `ignore`**。\n"
-            "- 如果是给电脑助手的任务、屏幕提问、追问或对助手刚才操作的反馈（例如质疑没打开、点错了、让继续/换一个、调整当前窗口/字体/页面），立刻逐行输出指令。\n\n"
+            "- 如果是给电脑助手的任务、屏幕提问、追问或对助手刚才操作的反馈，立刻逐行输出指令。\n\n"
         )
 
     sys_prompt = (
@@ -325,17 +405,18 @@ def stream_and_execute_visual(
         "click X Y\n"
         "double X Y\n"
         "right X Y\n"
+        "drag X1 Y1 X2 Y2          (平滑拖拽：画图、滑块、框选、拖放)\n"
         "key COMBO                 (如 ctrl+a, ctrl+=, ctrl+-, Return, Escape, alt+Left)\n"
         "type 文本                 (直接写文本，不加引号)\n"
-        "scroll down N [X Y]       (向下翻/滚 N 格)\n"
-        "scroll up N [X Y]         (向上翻/滚 N 格)\n"
-        "url https://...           (需要打开网址或站内搜索时优先用 url，比点地址栏更快更准)\n"
+        "scroll down|up|left|right N [X Y]\n"
+        "url https://...           (需要打开网址或站内搜索时优先用 url)\n"
+        "wait MS\n"
         "say 简短中文回复           (放最后一行，<=20字)\n"
         "规则：\n"
         "1. 若只需回答屏幕内容，只输出一行 say 回复。\n"
         "2. 点击输入框后若里面可能已有旧内容，先写 key ctrl+a 再写 type 新文本，最后 key Return。\n"
         "3. 若涉及删除/付款/转账/发送重要消息等不可逆高危操作，第一行必须写 confirm 原因。\n"
-        "4. 若用户明确要求画圈/标注屏幕或需要超过3步循环探索，只输出 delegate。"
+        "4. 若任务需要超过4步循环探索，只输出 delegate。"
     )
 
     user_prompt = f"刚听到语音：{task}" if allow_ignore else f"当前指令：{task}"
@@ -343,24 +424,26 @@ def stream_and_execute_visual(
         ctx_lines = [f"用户：{u} -> 助手：{a}" for u, a in history[-4:]]
         user_prompt = "最近对话上下文：\n" + "\n".join(ctx_lines) + "\n\n" + user_prompt
 
-    payload: dict[str, Any] = {
-        "model": model,
-        "stream": True,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": user_prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ],
-            },
-        ],
-        "max_tokens": 1536,
-        "temperature": 0,
-    }
-    if "gemini" in model and not model_override:
-        payload["reasoning_effort"] = "none"
+    def _build_payload(model_name: str) -> bytes:
+        p: dict[str, Any] = {
+            "model": model_name,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                },
+            ],
+            "max_tokens": 1536,
+            "temperature": 0,
+        }
+        if "gemini" in model_name.lower() and not model_override:
+            p["reasoning_effort"] = "none"
+        return json.dumps(p).encode("utf-8")
 
     dangerous_task = any(h in task for h in _DANGEROUS_HINTS)
     confirm_mode = dangerous_task
@@ -419,17 +502,15 @@ def stream_and_execute_visual(
                     acted += 1
         return True
 
-    raw_bytes = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
     last_err: Exception | None = None
+    tried_models: set[str] = set()
+    discovered_queue: list[str] = list(cached_models[1:]) if (cached_models and not model_override) else []
 
-    for attempt in range(2):
+    for attempt in range(4):
         buf = ""
         last_err = None
-        req = urllib.request.Request(api_url, data=raw_bytes, headers=headers)
+        tried_models.add(model)
+        req = urllib.request.Request(api_url, data=_build_payload(model), headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=16) as resp:
                 for raw in resp:
@@ -455,8 +536,15 @@ def stream_and_execute_visual(
 
             if buf.strip() and not delegated and not ignored and not cancel_check():
                 handle_line(buf)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
+            if not model_override:
+                if not discovered_queue:
+                    discovered_queue = [m for m in _discover_vision_models(api_url, headers) if m not in tried_models]
+                next_model = next((m for m in discovered_queue if m not in tried_models), None)
+                if next_model:
+                    model = next_model
+                    continue
 
         if cancel_check() or delegated or ignored or acted > 0 or say_parts or buffered_actions:
             break
@@ -466,7 +554,7 @@ def stream_and_execute_visual(
         break
 
     if last_err is not None and acted == 0 and not say_parts and not buffered_actions and not ignored and not delegated:
-        raise RuntimeError(f"模型服务连接超时或不可用 ({api_url}): {last_err}")
+        raise RuntimeError(f"模型服务连接超时或不可用 ({api_url}, model={model}): {last_err}")
 
     if ignored:
         return ("", 0, "ignored")

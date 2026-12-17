@@ -6,7 +6,15 @@ import io
 import sys
 from typing import TYPE_CHECKING
 
-from .base import DesktopBackend, MonitorInfo, WindowInfo, in_rect, is_skydive_window
+from .base import (
+    DesktopBackend,
+    MonitorInfo,
+    UIElementInfo,
+    WindowInfo,
+    in_rect,
+    is_skydive_window,
+    normalize_key_combo,
+)
 
 if TYPE_CHECKING:
     pass
@@ -21,9 +29,11 @@ def capture_region_jpeg_mss(
     gh: int,
     max_width: int = 1280,
     quality: int = 75,
+    *,
+    cursor_pos: tuple[int, int] | None = None,
 ) -> tuple[bytes, tuple[int, int]]:
     """Fast cross-platform region screenshot using mss + Pillow (with ImageGrab fallback)."""
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
     img: Image.Image | None = None
     try:
@@ -38,6 +48,7 @@ def capture_region_jpeg_mss(
         img = ImageGrab.grab(bbox=(gx, gy, gx + gw, gy + gh), all_screens=True).convert("RGB")
 
     w, h = img.size
+    scale = 1.0
     if w > max_width:
         scale = max_width / float(w)
         w2 = max_width
@@ -45,6 +56,19 @@ def capture_region_jpeg_mss(
         img = img.resize((w2, h2), Image.Resampling.BILINEAR)
     else:
         w2, h2 = w, h
+
+    # Optional cursor crosshair overlay so Vision agents see exact pointer location
+    if cursor_pos is not None:
+        cx_rel = cursor_pos[0] - gx
+        cy_rel = cursor_pos[1] - gy
+        if 0 <= cx_rel < gw and 0 <= cy_rel < gh:
+            px = int(round(cx_rel * scale))
+            py = int(round(cy_rel * scale))
+            draw = ImageDraw.Draw(img)
+            r = 10
+            draw.ellipse((px - r, py - r, px + r, py + r), outline=(255, 40, 40), width=2)
+            draw.line((px - r - 4, py, px + r + 4, py), fill=(255, 40, 40), width=2)
+            draw.line((px, py - r - 4, px, py + r + 4), fill=(255, 40, 40), width=2)
 
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality, optimize=False)
@@ -75,9 +99,11 @@ def get_backend() -> DesktopBackend:
 __all__ = [
     "DesktopBackend",
     "MonitorInfo",
+    "UIElementInfo",
     "WindowInfo",
     "capture_region_jpeg_mss",
     "get_backend",
     "in_rect",
     "is_skydive_window",
+    "normalize_key_combo",
 ]

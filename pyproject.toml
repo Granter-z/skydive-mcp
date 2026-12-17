@@ -1,7 +1,7 @@
 [project]
 name = "skydive-mcp"
-version = "2.0.0"
-description = "Cross-platform (Windows / Linux / macOS) desktop control MCP server"
+version = "3.0.0"
+description = "Sky-class cross-platform (Windows / Linux / macOS) desktop control MCP server for all AI Agents"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

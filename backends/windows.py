@@ -1,17 +1,28 @@
-"""Native Windows desktop backend using Win32 API (ctypes) + mss/Pillow + Windows UI Automation."""
+"""Native Windows Sky-class desktop backend: Win32 API (ctypes) + mss/Pillow + Windows UI Automation.
+
+Features:
+- Per-Monitor DPI-Aware V2 coordinate consistency
+- Window-scoped capture & actions (eliminates focus drift)
+- Full mouse primitives: left/double/right/middle/hover, modifier clicks, smooth drag, 4-way scroll (WHEEL + HWHEEL)
+- Dual-mode UTF-8 typing: native KEYEVENTF_UNICODE keystroke synthesis (handles Emoji surrogate pairs & apps
+  that block/hijack Ctrl+V like Win11 Calculator Graphing & Paint Text!) + clipboard-preserving fast paste
+- Deep semantic UI Automation inspection (`inspect_elements`) with pattern discovery & cached `e1..eN` refs
+- Universal app launcher (`launch_app`) & full window lifecycle (focus/minimize/maximize/restore/close/move_resize)
+"""
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
 import os
+import shlex
 import shutil
 import subprocess
 import time
 from typing import Any
 
 from . import capture_region_jpeg_mss
-from .base import DesktopBackend, MonitorInfo, WindowInfo, is_skydive_window
+from .base import DesktopBackend, MonitorInfo, UIElementInfo, WindowInfo, is_skydive_window
 
 # ---- Win32 constants ----
 
@@ -20,25 +31,42 @@ GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 DWMWA_CLOAKED = 14
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+WM_CLOSE = 0x0010
 
 SW_RESTORE = 9
 SW_SHOWMAXIMIZED = 3
 SW_MINIMIZE = 6
 SW_SHOW = 5
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
 WHEEL_DELTA = 120
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
@@ -117,83 +145,38 @@ class INPUT(ctypes.Structure):
 
 
 _EXTENDED_VKS = {
-    0x21,  # Page Up
-    0x22,  # Page Down
-    0x23,  # End
-    0x24,  # Home
-    0x25,  # Left
-    0x26,  # Up
-    0x27,  # Right
-    0x28,  # Down
-    0x2D,  # Insert
-    0x2E,  # Delete
-    0x5B,  # LWin
-    0x5C,  # RWin
-    0xA3,  # RControl
-    0xA5,  # RMenu
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5,
 }
 
 _WIN_VK: dict[str, int] = {
-    "return": 0x0D,
-    "enter": 0x0D,
-    "escape": 0x1B,
-    "esc": 0x1B,
-    "backspace": 0x08,
-    "bksp": 0x08,
-    "delete": 0x2E,
-    "del": 0x2E,
-    "tab": 0x09,
-    "space": 0x20,
-    "ctrl": 0x11,
-    "control": 0x11,
-    "alt": 0x12,
-    "menu": 0x12,
+    "return": 0x0D, "enter": 0x0D,
+    "escape": 0x1B, "esc": 0x1B,
+    "backspace": 0x08, "bksp": 0x08,
+    "delete": 0x2E, "del": 0x2E,
+    "tab": 0x09, "space": 0x20,
+    "ctrl": 0x11, "control": 0x11,
+    "alt": 0x12, "menu": 0x12, "option": 0x12,
     "shift": 0x10,
-    "super": 0x5B,
-    "win": 0x5B,
-    "meta": 0x5B,
-    "cmd": 0x5B,
-    "up": 0x26,
-    "down": 0x28,
-    "left": 0x25,
-    "right": 0x27,
-    "page_up": 0x21,
-    "pageup": 0x21,
-    "page_down": 0x22,
-    "pagedown": 0x22,
-    "home": 0x24,
-    "end": 0x23,
-    "insert": 0x2D,
-    "equal": 0xBB,
-    "plus": 0xBB,
-    "=": 0xBB,
-    "+": 0xBB,
-    "minus": 0xBD,
-    "-": 0xBD,
-    "comma": 0xBC,
-    ",": 0xBC,
-    "period": 0xBE,
-    ".": 0xBE,
-    "slash": 0xBF,
-    "/": 0xBF,
-    "semicolon": 0xBA,
-    ";": 0xBA,
-    "apostrophe": 0xDE,
-    "'": 0xDE,
-    "bracketleft": 0xDB,
-    "[": 0xDB,
-    "bracketright": 0xDD,
-    "]": 0xDD,
-    "backslash": 0xDC,
-    "\\": 0xDC,
-    "grave": 0xC0,
-    "`": 0xC0,
-    "xf86audionext": 0xB0,
-    "xf86audioprev": 0xB1,
-    "xf86audioplay": 0xB3,
-    "xf86audiomute": 0xAD,
-    "xf86audiolowervolume": 0xAE,
-    "xf86audioraisevolume": 0xAF,
+    "super": 0x5B, "win": 0x5B, "meta": 0x5B, "cmd": 0x5B,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "page_up": 0x21, "pageup": 0x21,
+    "page_down": 0x22, "pagedown": 0x22,
+    "home": 0x24, "end": 0x23, "insert": 0x2D,
+    "equal": 0xBB, "plus": 0xBB, "=": 0xBB, "+": 0xBB,
+    "minus": 0xBD, "-": 0xBD,
+    "comma": 0xBC, ",": 0xBC,
+    "period": 0xBE, ".": 0xBE,
+    "slash": 0xBF, "/": 0xBF,
+    "semicolon": 0xBA, ";": 0xBA,
+    "apostrophe": 0xDE, "'": 0xDE,
+    "bracketleft": 0xDB, "[": 0xDB,
+    "bracketright": 0xDD, "]": 0xDD,
+    "backslash": 0xDC, "\\": 0xDC,
+    "grave": 0xC0, "`": 0xC0,
+    "printscreen": 0x2C, "snapshot": 0x2C,
+    "xf86audionext": 0xB0, "xf86audioprev": 0xB1, "xf86audioplay": 0xB3,
+    "xf86audiomute": 0xAD, "xf86audiolowervolume": 0xAE, "xf86audioraisevolume": 0xAF,
 }
 for _i in range(1, 13):
     _WIN_VK[f"f{_i}"] = 0x6F + _i
@@ -203,33 +186,25 @@ for _ch in "0123456789":
     _WIN_VK[_ch] = ord(_ch)
 
 _SKIP_CLASSES = (
-    "progman",
-    "workerw",
-    "shell_traywnd",
-    "shell_secondarytraywnd",
-    "windows.ui.core.corewindow",
-    "ime",
-    "msctfime ui",
+    "progman", "workerw", "shell_traywnd", "shell_secondarytraywnd",
+    "windows.ui.core.corewindow", "ime", "msctfime ui",
 )
 
 _SKIP_TITLES = (
-    "program manager",
-    "windows input experience",
-    "microsoft text input application",
-    "default ime",
-    "msctfime ui",
+    "program manager", "windows input experience",
+    "microsoft text input application", "default ime", "msctfime ui",
 )
 
 _TERMINAL_HINTS = (
-    "windowsterminal",
-    "cascadia_hosting_window_class",
-    "mintty",
-    "alacritty",
-    "wezterm",
-    "kitty",
+    "windowsterminal", "cascadia_hosting_window_class",
+    "mintty", "alacritty", "wezterm", "kitty",
 )
 
-# Spoken aliases -> (window match keywords, launch spec)
+# Apps where Ctrl+V is hijacked (e.g. Paste Image in Paint) or ignored (e.g. Calculator Graphing RichEditBox)
+_KEYSTROKE_PREFERRED_APPS = (
+    "mspaint", "calculator", "applicationframehost",
+)
+
 _WIN_APP_CATALOG: list[tuple[tuple[str, ...], tuple[str, ...], str | list[str]]] = [
     (("浏览器", "chrome", "谷歌浏览器", "网页"), ("chrome", "msedge", "firefox"), "https://"),
     (("edge", "微软浏览器"), ("msedge", "edge"), ["cmd", "/c", "start", "", "msedge"]),
@@ -238,7 +213,10 @@ _WIN_APP_CATALOG: list[tuple[tuple[str, ...], tuple[str, ...], str | list[str]]]
     (("设置", "系统设置", "settings"), ("systemsettings", "设置", "settings"), "ms-settings:"),
     (("文件", "文件管理器", "资源管理器", "文件夹"), ("explorer", "文件资源管理器", "file explorer"), ["explorer.exe"]),
     (("记事本", "notepad"), ("notepad", "记事本"), ["notepad.exe"]),
+    (("画图", "paint", "mspaint"), ("mspaint", "画图", "paint"), ["mspaint.exe"]),
     (("计算器", "calculator"), ("calculator", "计算器"), ["calc.exe"]),
+    (("任务管理器", "taskmgr"), ("taskmgr", "任务管理器", "task manager"), ["taskmgr.exe"]),
+    (("截屏", "截图工具", "snippingtool"), ("snippingtool", "截图工具"), ["explorer.exe", "ms-screenclip:"]),
     (("vscode", "vs code", "代码编辑器"), ("code", "visual studio code"), ["cmd", "/c", "start", "", "code"]),
     (("obsidian", "笔记"), ("obsidian",), ["cmd", "/c", "start", "", "obsidian://"]),
     (("qq", "扣扣"), ("qq",), ["cmd", "/c", "start", "", "QQ"]),
@@ -260,7 +238,7 @@ _WIN_FOLDER_MAP: dict[str, tuple[str, str]] = {
     "桌面目录": ("~/Desktop", "已打开桌面目录"),
 }
 
-_UIA_CLICKABLE_CONTROLS = {
+_UIA_INTERACTIVE_ROLES = {
     "ButtonControl",
     "MenuItemControl",
     "TabItemControl",
@@ -271,15 +249,30 @@ _UIA_CLICKABLE_CONTROLS = {
     "ListItemControl",
     "TreeItemControl",
     "ComboBoxControl",
+    "EditControl",
+    "SliderControl",
+    "SpinnerControl",
+    "DataItemControl",
+    "MenuBarControl",
+    "ScrollBarControl",
+    "DocumentControl",
+}
+
+_UIA_CONTAINER_CANDIDATE_ROLES = {
+    "GroupControl",
+    "CustomControl",
+    "PaneControl",
+    "TextControl",
 }
 
 
 class WindowsBackend(DesktopBackend):
-    """Native Windows desktop backend with DPI awareness and zero external binary dependencies."""
+    """Native Windows Sky-class desktop backend with DPI awareness and full Win32/UIA capabilities."""
 
     platform_name = "windows"
 
     def __init__(self) -> None:
+        super().__init__()
         self._user32 = ctypes.windll.user32
         self._kernel32 = ctypes.windll.kernel32
         self._dwmapi = getattr(ctypes.windll, "dwmapi", None)
@@ -297,10 +290,14 @@ class WindowsBackend(DesktopBackend):
         u.GetWindowTextW.restype = ctypes.c_int
         u.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
         u.GetClassNameW.restype = ctypes.c_int
+        u.IsWindow.argtypes = [wt.HWND]
+        u.IsWindow.restype = wt.BOOL
         u.IsWindowVisible.argtypes = [wt.HWND]
         u.IsWindowVisible.restype = wt.BOOL
         u.IsIconic.argtypes = [wt.HWND]
         u.IsIconic.restype = wt.BOOL
+        u.IsZoomed.argtypes = [wt.HWND]
+        u.IsZoomed.restype = wt.BOOL
         u.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(RECT)]
         u.GetWindowRect.restype = wt.BOOL
         u.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
@@ -313,12 +310,18 @@ class WindowsBackend(DesktopBackend):
         u.BringWindowToTop.restype = wt.BOOL
         u.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
         u.ShowWindow.restype = wt.BOOL
+        u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+        u.SetWindowPos.restype = wt.BOOL
+        u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.PostMessageW.restype = wt.BOOL
         u.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
         u.AttachThreadInput.restype = wt.BOOL
         u.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
         u.SetCursorPos.restype = wt.BOOL
         u.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
         u.GetCursorPos.restype = wt.BOOL
+        u.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u.GetSystemMetrics.restype = ctypes.c_int
         u.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         u.SendInput.restype = wt.UINT
         u.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
@@ -327,6 +330,8 @@ class WindowsBackend(DesktopBackend):
         u.OpenClipboard.restype = wt.BOOL
         u.EmptyClipboard.restype = wt.BOOL
         u.CloseClipboard.restype = wt.BOOL
+        u.GetClipboardData.argtypes = [wt.UINT]
+        u.GetClipboardData.restype = ctypes.c_void_p
         u.SetClipboardData.argtypes = [wt.UINT, ctypes.c_void_p]
         u.SetClipboardData.restype = ctypes.c_void_p
 
@@ -348,7 +353,6 @@ class WindowsBackend(DesktopBackend):
 
     def _enable_dpi_awareness(self) -> None:
         try:
-            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
             self._user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
             self._user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
             if self._user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
@@ -356,8 +360,7 @@ class WindowsBackend(DesktopBackend):
         except Exception:
             pass
         try:
-            shcore = ctypes.windll.shcore
-            shcore.SetProcessDpiAwareness(2)
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
             return
         except Exception:
             pass
@@ -374,10 +377,7 @@ class WindowsBackend(DesktopBackend):
         cloaked = wt.DWORD(0)
         try:
             res = self._dwmapi.DwmGetWindowAttribute(
-                wt.HWND(hwnd),
-                wt.DWORD(DWMWA_CLOAKED),
-                ctypes.byref(cloaked),
-                ctypes.sizeof(cloaked),
+                wt.HWND(hwnd), wt.DWORD(DWMWA_CLOAKED), ctypes.byref(cloaked), ctypes.sizeof(cloaked)
             )
             return res == 0 and cloaked.value != 0
         except Exception:
@@ -396,42 +396,54 @@ class WindowsBackend(DesktopBackend):
         self._user32.GetClassNameW(hwnd, buf, 256)
         return buf.value.strip().lower()
 
-    def _hwnd_process_name(self, hwnd: int) -> str:
+    def _hwnd_pid_and_process(self, hwnd: int) -> tuple[int, str]:
         pid = wt.DWORD(0)
         self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if not pid.value:
-            return ""
+            return (0, "")
         handle = self._kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
         if not handle:
-            return ""
+            return (int(pid.value), "")
         try:
             size = wt.DWORD(512)
             buf = ctypes.create_unicode_buffer(512)
             if self._kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
                 exe = os.path.basename(buf.value).lower()
-                return exe[:-4] if exe.endswith(".exe") else exe
+                return (int(pid.value), exe[:-4] if exe.endswith(".exe") else exe)
         finally:
             self._kernel32.CloseHandle(handle)
-        return ""
+        return (int(pid.value), "")
 
-    def _hwnd_wm_class(self, hwnd: int) -> str:
-        proc = self._hwnd_process_name(hwnd)
+    def _hwnd_wm_class(self, hwnd: int) -> tuple[int, str]:
+        pid, proc = self._hwnd_pid_and_process(hwnd)
         cls = self._hwnd_class(hwnd)
         if proc and cls:
-            return f"{proc}.{cls}"
-        return proc or cls
+            return (pid, f"{proc}.{cls}")
+        return (pid, proc or cls)
 
     def _hwnd_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        if self._user32.IsIconic(hwnd):
+            return None
         r = RECT()
-        if not self._user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        # Prefer DWM extended frame bounds for crisp shadow-free bounds on Win10/11
+        got_dwm = False
+        if self._dwmapi is not None:
+            try:
+                res = self._dwmapi.DwmGetWindowAttribute(
+                    wt.HWND(hwnd), wt.DWORD(DWMWA_EXTENDED_FRAME_BOUNDS), ctypes.byref(r), ctypes.sizeof(r)
+                )
+                got_dwm = (res == 0 and (r.right - r.left) > 0 and (r.bottom - r.top) > 0)
+            except Exception:
+                got_dwm = False
+        if not got_dwm and not self._user32.GetWindowRect(hwnd, ctypes.byref(r)):
             return None
         w = r.right - r.left
         h = r.bottom - r.top
-        if w <= 0 or h <= 0:
+        if w <= 0 or h <= 0 or r.left <= -30000 or r.top <= -30000:
             return None
         return (r.left, r.top, w, h)
 
-    def _is_valid_app_window(self, hwnd: int, *, allow_minimized: bool = True) -> tuple[str, str, tuple[int, int, int, int] | None] | None:
+    def _build_window_info(self, hwnd: int, fg_hwnd: int, *, allow_minimized: bool = True) -> WindowInfo | None:
         if not self._user32.IsWindowVisible(hwnd):
             return None
         if self._is_cloaked(hwnd):
@@ -445,24 +457,35 @@ class WindowsBackend(DesktopBackend):
         cls = self._hwnd_class(hwnd)
         if cls in _SKIP_CLASSES:
             return None
-        wclass = self._hwnd_wm_class(hwnd)
+        pid, wclass = self._hwnd_wm_class(hwnd)
         if is_skydive_window(wclass, title):
             return None
-        if not allow_minimized and self._user32.IsIconic(hwnd):
+
+        is_min = bool(self._user32.IsIconic(hwnd))
+        is_max = bool(self._user32.IsZoomed(hwnd))
+        if is_min and not allow_minimized:
             return None
-        rect = self._hwnd_rect(hwnd)
-        if rect is None or rect[2] < 40 or rect[3] < 40:
-            if not (allow_minimized and self._user32.IsIconic(hwnd)):
-                return None
-        return (wclass, title, rect)
+
+        rect = None if is_min else self._hwnd_rect(hwnd)
+        if not is_min and (rect is None or rect[2] < 40 or rect[3] < 40):
+            return None
+
+        return WindowInfo(
+            id=f"0x{hwnd:08x}",
+            wm_class=wclass,
+            title=title,
+            rect=rect,
+            is_active=(hwnd == fg_hwnd),
+            is_minimized=is_min,
+            is_maximized=is_max,
+            pid=pid,
+        )
 
     @staticmethod
     def _parse_hwnd(wid: str) -> int | None:
         s = wid.strip().lower()
         try:
-            if s.startswith("0x"):
-                return int(s, 16)
-            return int(s, 10)
+            return int(s, 16) if s.startswith("0x") else int(s, 10)
         except ValueError:
             return None
 
@@ -474,12 +497,23 @@ class WindowsBackend(DesktopBackend):
         return sent == len(items)
 
     @staticmethod
-    def _mouse_input(flags: int, mouse_data: int = 0) -> INPUT:
+    def _mouse_input(flags: int, mouse_data: int = 0, dx: int = 0, dy: int = 0) -> INPUT:
         inp = INPUT()
         inp.type = INPUT_MOUSE
+        inp.mi.dx = int(dx)
+        inp.mi.dy = int(dy)
         inp.mi.dwFlags = flags
         inp.mi.mouseData = mouse_data & 0xFFFFFFFF
         return inp
+
+    def _to_virtual_abs(self, x: int, y: int) -> tuple[int, int]:
+        vx = self._user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = self._user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = max(1, self._user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = max(1, self._user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        ax = int(round(((x - vx) + 0.5) * 65535.0 / vw))
+        ay = int(round(((y - vy) + 0.5) * 65535.0 / vh))
+        return (max(0, min(65535, ax)), max(0, min(65535, ay)))
 
     @staticmethod
     def _key_input(vk: int, *, up: bool = False) -> INPUT:
@@ -491,6 +525,16 @@ class WindowsBackend(DesktopBackend):
         inp = INPUT()
         inp.type = INPUT_KEYBOARD
         inp.ki.wVk = vk
+        inp.ki.dwFlags = flags
+        return inp
+
+    @staticmethod
+    def _unicode_input(code_unit: int, *, up: bool = False) -> INPUT:
+        flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0)
+        inp = INPUT()
+        inp.type = INPUT_KEYBOARD
+        inp.ki.wVk = 0
+        inp.ki.wScan = code_unit & 0xFFFF
         inp.ki.dwFlags = flags
         return inp
 
@@ -525,9 +569,22 @@ class WindowsBackend(DesktopBackend):
         monitor: int | None = None,
         max_width: int = 1280,
         quality: int = 75,
+        *,
+        window_id: str | None = None,
+        draw_cursor: bool = False,
     ) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
-        gx, gy, gw, gh = self.get_monitor_geo(monitor)
-        jpg, img_size = capture_region_jpeg_mss(gx, gy, gw, gh, max_width=max_width, quality=quality)
+        if window_id:
+            ready = self.ensure_window_ready(window_id)
+            if ready is None:
+                raise RuntimeError(f"无法获取目标窗口区域: {window_id}")
+            _, gx, gy, gw, gh = ready
+        else:
+            gx, gy, gw, gh = self.get_monitor_geo(monitor)
+
+        cursor = self.get_mouse_position() if draw_cursor else None
+        jpg, img_size = capture_region_jpeg_mss(
+            gx, gy, gw, gh, max_width=max_width, quality=quality, cursor_pos=cursor
+        )
         return jpg, (gx, gy, gw, gh), img_size
 
     # ---- Windows ----
@@ -538,18 +595,9 @@ class WindowsBackend(DesktopBackend):
         enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
         def _cb(hwnd: int, _lparam: int) -> bool:
-            info = self._is_valid_app_window(hwnd, allow_minimized=True)
+            info = self._build_window_info(hwnd, fg, allow_minimized=True)
             if info is not None:
-                wclass, title, rect = info
-                wins.append(
-                    WindowInfo(
-                        id=f"0x{hwnd:08x}",
-                        wm_class=wclass,
-                        title=title,
-                        rect=rect,
-                        is_active=(hwnd == fg),
-                    )
-                )
+                wins.append(info)
             return True
 
         self._user32.EnumWindows(enum_proc(_cb), 0)
@@ -558,18 +606,17 @@ class WindowsBackend(DesktopBackend):
     def get_top_target_window(self) -> tuple[str, int, int, int, int] | None:
         fg = int(self._user32.GetForegroundWindow() or 0)
         if fg:
-            info = self._is_valid_app_window(fg, allow_minimized=False)
-            if info is not None and info[2] is not None:
-                return (f"0x{fg:08x}", *info[2])
+            info = self._build_window_info(fg, fg, allow_minimized=False)
+            if info is not None and info.rect is not None:
+                return (info.id, *info.rect)
 
-        # EnumWindows returns windows in Z-order (top to bottom)
         top_found: list[tuple[str, int, int, int, int]] = []
         enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
         def _cb(hwnd: int, _lparam: int) -> bool:
-            info = self._is_valid_app_window(hwnd, allow_minimized=False)
-            if info is not None and info[2] is not None:
-                top_found.append((f"0x{hwnd:08x}", *info[2]))
+            info = self._build_window_info(hwnd, fg, allow_minimized=False)
+            if info is not None and info.rect is not None:
+                top_found.append((info.id, *info.rect))
                 return False
             return True
 
@@ -578,13 +625,14 @@ class WindowsBackend(DesktopBackend):
 
     def focus_window_by_id(self, wid: str) -> bool:
         hwnd = self._parse_hwnd(wid)
-        if hwnd is None or hwnd <= 0:
+        if hwnd is None or hwnd <= 0 or not self._user32.IsWindow(hwnd):
             return False
         if not self._user32.IsWindowVisible(hwnd):
             return False
 
         if self._user32.IsIconic(hwnd):
             self._user32.ShowWindow(hwnd, SW_RESTORE)
+            time.sleep(0.05)
 
         fg = int(self._user32.GetForegroundWindow() or 0)
         if fg == hwnd:
@@ -605,7 +653,6 @@ class WindowsBackend(DesktopBackend):
             self._user32.BringWindowToTop(hwnd)
             ok = bool(self._user32.SetForegroundWindow(hwnd))
             if not ok:
-                # Standard Win32 workaround when foreground lock is active: tap Alt keyup
                 self._send_inputs([self._key_input(0x12, up=False), self._key_input(0x12, up=True)])
                 ok = bool(self._user32.SetForegroundWindow(hwnd))
             return ok or int(self._user32.GetForegroundWindow() or 0) == hwnd
@@ -618,9 +665,9 @@ class WindowsBackend(DesktopBackend):
     def ensure_target_window_focused(self) -> tuple[str, int, int, int, int] | None:
         fg = int(self._user32.GetForegroundWindow() or 0)
         if fg:
-            info = self._is_valid_app_window(fg, allow_minimized=False)
-            if info is not None and info[2] is not None:
-                return (f"0x{fg:08x}", *info[2])
+            info = self._build_window_info(fg, fg, allow_minimized=False)
+            if info is not None and info.rect is not None:
+                return (info.id, *info.rect)
 
         top = self.get_top_target_window()
         if top is not None:
@@ -640,6 +687,20 @@ class WindowsBackend(DesktopBackend):
         hwnd = self._parse_hwnd(wid)
         return bool(hwnd and self._user32.ShowWindow(hwnd, SW_MINIMIZE))
 
+    def close_window_by_id(self, wid: str) -> bool:
+        hwnd = self._parse_hwnd(wid)
+        if not hwnd or not self._user32.IsWindow(hwnd):
+            return False
+        return bool(self._user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+
+    def move_resize_window(self, wid: str, x: int, y: int, width: int, height: int) -> bool:
+        hwnd = self._parse_hwnd(wid)
+        if not hwnd or not self._user32.IsWindow(hwnd):
+            return False
+        if self._user32.IsIconic(hwnd) or self._user32.IsZoomed(hwnd):
+            self._user32.ShowWindow(hwnd, SW_RESTORE)
+        return bool(self._user32.SetWindowPos(hwnd, 0, int(x), int(y), int(width), int(height), SWP_NOZORDER))
+
     # ---- Mouse ----
 
     def get_mouse_position(self) -> tuple[int, int] | None:
@@ -649,34 +710,106 @@ class WindowsBackend(DesktopBackend):
         return None
 
     def move_mouse(self, x: int, y: int) -> bool:
-        return bool(self._user32.SetCursorPos(int(x), int(y)))
+        ax, ay = self._to_virtual_abs(int(x), int(y))
+        ok = self._send_inputs([
+            self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, ax, ay)
+        ])
+        if not ok:
+            return bool(self._user32.SetCursorPos(int(x), int(y)))
+        return True
 
-    def click(self, x: int, y: int, button: str = "left") -> bool:
+    def click(
+        self,
+        x: int,
+        y: int,
+        button: str = "left",
+        modifiers: list[str] | None = None,
+    ) -> bool:
         if not self.move_mouse(x, y):
             return False
+        if button == "hover":
+            return True
         time.sleep(0.02)
-        if button == "left":
-            return self._send_inputs([
-                self._mouse_input(MOUSEEVENTF_LEFTDOWN),
-                self._mouse_input(MOUSEEVENTF_LEFTUP),
-            ])
-        if button == "double":
-            ok1 = self._send_inputs([
-                self._mouse_input(MOUSEEVENTF_LEFTDOWN),
-                self._mouse_input(MOUSEEVENTF_LEFTUP),
-            ])
-            time.sleep(0.06)
-            ok2 = self._send_inputs([
-                self._mouse_input(MOUSEEVENTF_LEFTDOWN),
-                self._mouse_input(MOUSEEVENTF_LEFTUP),
-            ])
-            return ok1 and ok2
-        if button == "right":
-            return self._send_inputs([
-                self._mouse_input(MOUSEEVENTF_RIGHTDOWN),
-                self._mouse_input(MOUSEEVENTF_RIGHTUP),
-            ])
-        return False
+
+        mod_vks: list[int] = []
+        if modifiers:
+            for m in modifiers:
+                vk = _WIN_VK.get(m.strip().lower())
+                if vk is not None:
+                    mod_vks.append(vk)
+
+        if mod_vks:
+            self._send_inputs([self._key_input(vk, up=False) for vk in mod_vks])
+            time.sleep(0.015)
+
+        try:
+            if button == "left":
+                return self._send_inputs([
+                    self._mouse_input(MOUSEEVENTF_LEFTDOWN),
+                    self._mouse_input(MOUSEEVENTF_LEFTUP),
+                ])
+            if button == "double":
+                ok1 = self._send_inputs([
+                    self._mouse_input(MOUSEEVENTF_LEFTDOWN),
+                    self._mouse_input(MOUSEEVENTF_LEFTUP),
+                ])
+                time.sleep(0.06)
+                ok2 = self._send_inputs([
+                    self._mouse_input(MOUSEEVENTF_LEFTDOWN),
+                    self._mouse_input(MOUSEEVENTF_LEFTUP),
+                ])
+                return ok1 and ok2
+            if button == "right":
+                return self._send_inputs([
+                    self._mouse_input(MOUSEEVENTF_RIGHTDOWN),
+                    self._mouse_input(MOUSEEVENTF_RIGHTUP),
+                ])
+            if button == "middle":
+                return self._send_inputs([
+                    self._mouse_input(MOUSEEVENTF_MIDDLEDOWN),
+                    self._mouse_input(MOUSEEVENTF_MIDDLEUP),
+                ])
+            return False
+        finally:
+            if mod_vks:
+                time.sleep(0.015)
+                self._send_inputs([self._key_input(vk, up=True) for vk in reversed(mod_vks)])
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        button: str = "left",
+        duration_ms: int = 300,
+        steps: int = 24,
+    ) -> bool:
+        down_flag = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
+        up_flag = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
+
+        if not self.move_mouse(x1, y1):
+            return False
+        time.sleep(0.03)
+        if not self._send_inputs([self._mouse_input(down_flag)]):
+            return False
+
+        n_steps = max(2, min(200, int(steps)))
+        step_delay = max(0.004, (max(40, int(duration_ms)) / 1000.0) / n_steps)
+        try:
+            time.sleep(0.03)
+            for i in range(1, n_steps + 1):
+                # Smooth ease-in-out curve feels natural to apps with drag thresholds (Paint, Explorer, sliders)
+                t = i / float(n_steps)
+                eased = t * t * (3.0 - 2.0 * t)
+                cx = int(round(x1 + (x2 - x1) * eased))
+                cy = int(round(y1 + (y2 - y1) * eased))
+                self.move_mouse(cx, cy)
+                time.sleep(step_delay)
+            time.sleep(0.03)
+        finally:
+            self._send_inputs([self._mouse_input(up_flag)])
+        return True
 
     def scroll(
         self,
@@ -691,15 +824,23 @@ class WindowsBackend(DesktopBackend):
         else:
             self.ensure_pointer_in_target_window()
 
-        delta = -WHEEL_DELTA if direction == "down" else WHEEL_DELTA
+        if direction in ("down", "up"):
+            flag = MOUSEEVENTF_WHEEL
+            delta = -WHEEL_DELTA if direction == "down" else WHEEL_DELTA
+        elif direction in ("left", "right"):
+            flag = MOUSEEVENTF_HWHEEL
+            delta = WHEEL_DELTA if direction == "right" else -WHEEL_DELTA
+        else:
+            return False
+
         ok = True
         for _ in range(max(1, steps)):
-            if not self._send_inputs([self._mouse_input(MOUSEEVENTF_WHEEL, delta)]):
+            if not self._send_inputs([self._mouse_input(flag, delta)]):
                 ok = False
             time.sleep(0.015)
         return ok
 
-    # ---- Keyboard & Text ----
+    # ---- Keyboard, Clipboard & Dual-Mode UTF-8 Text ----
 
     def send_key(self, combo: str) -> bool:
         raw = combo.strip()
@@ -721,7 +862,28 @@ class WindowsBackend(DesktopBackend):
         ups = [self._key_input(vk, up=True) for vk in reversed(vks)]
         return self._send_inputs(downs + ups)
 
-    def _set_clipboard_text(self, text: str) -> bool:
+    def get_clipboard(self) -> str:
+        for _ in range(10):
+            if self._user32.OpenClipboard(0):
+                break
+            time.sleep(0.01)
+        else:
+            return ""
+        try:
+            h = self._user32.GetClipboardData(CF_UNICODETEXT)
+            if not h:
+                return ""
+            ptr = self._kernel32.GlobalLock(h)
+            if not ptr:
+                return ""
+            try:
+                return ctypes.wstring_at(ptr)
+            finally:
+                self._kernel32.GlobalUnlock(h)
+        finally:
+            self._user32.CloseClipboard()
+
+    def set_clipboard(self, text: str) -> bool:
         data = (text + "\x00").encode("utf-16-le")
         for _ in range(10):
             if self._user32.OpenClipboard(0):
@@ -751,69 +913,258 @@ class WindowsBackend(DesktopBackend):
         finally:
             self._user32.CloseClipboard()
 
-    def type_text(self, text: str) -> bool:
+    def _type_unicode_keystrokes(self, text: str) -> bool:
+        """Synthesize native Win32 KEYEVENTF_UNICODE events (handles BMP, Emoji surrogate pairs, newlines, tabs)."""
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        for ch in normalized:
+            if ch == "\n":
+                if not self._send_inputs([self._key_input(0x0D, up=False), self._key_input(0x0D, up=True)]):
+                    return False
+                time.sleep(0.008)
+                continue
+            if ch == "\t":
+                if not self._send_inputs([self._key_input(0x09, up=False), self._key_input(0x09, up=True)]):
+                    return False
+                time.sleep(0.005)
+                continue
+
+            utf16 = ch.encode("utf-16-le")
+            units = [int.from_bytes(utf16[i : i + 2], "little") for i in range(0, len(utf16), 2)]
+            if len(units) == 1:
+                events = [self._unicode_input(units[0], up=False), self._unicode_input(units[0], up=True)]
+            else:
+                # Surrogate pair (e.g. Emoji): send high-down, low-down, high-up, low-up atomically
+                events = [
+                    self._unicode_input(units[0], up=False),
+                    self._unicode_input(units[1], up=False),
+                    self._unicode_input(units[0], up=True),
+                    self._unicode_input(units[1], up=True),
+                ]
+            if not self._send_inputs(events):
+                return False
+            time.sleep(0.004)
+        return True
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        mode: str = "auto",
+        preserve_clipboard: bool = True,
+    ) -> bool:
         self.ensure_target_window_focused()
-        if not self._set_clipboard_text(text):
-            return False
         fg = int(self._user32.GetForegroundWindow() or 0)
-        wclass = self._hwnd_wm_class(fg) if fg else ""
+        _, wclass = self._hwnd_wm_class(fg) if fg else (0, "")
+
+        chosen = mode.lower().strip()
+        if chosen == "auto":
+            if any(h in wclass for h in _KEYSTROKE_PREFERRED_APPS) or len(text) <= 120:
+                chosen = "keystroke"
+            else:
+                chosen = "clipboard"
+
+        if chosen == "keystroke":
+            return self._type_unicode_keystrokes(text)
+
+        prev_clip = self.get_clipboard() if preserve_clipboard else None
+        if not self.set_clipboard(text):
+            return self._type_unicode_keystrokes(text)
         is_term = any(t in wclass for t in _TERMINAL_HINTS)
         combo = "ctrl+shift+v" if is_term else "ctrl+v"
         time.sleep(0.03)
-        return self.send_key(combo)
+        ok = self.send_key(combo)
+        if preserve_clipboard and prev_clip is not None:
+            time.sleep(0.08)
+            self.set_clipboard(prev_clip)
+        return ok
 
-    # ---- Windows UI Automation ----
+    # ---- Deep Semantic Windows UI Automation ----
 
-    def click_element_by_name(self, name: str) -> str | None:
-        target = name.strip().lower()
-        if not target or len(target) > 32:
-            return None
+    @staticmethod
+    def _extract_uia_patterns_and_value(node: Any) -> tuple[tuple[str, ...], str]:
+        patterns: list[str] = []
+        val = ""
+        try:
+            if node.GetPattern(10000):  # InvokePattern
+                patterns.append("invoke")
+        except Exception:
+            pass
+        try:
+            tp = node.GetPattern(10015)  # TogglePattern
+            if tp:
+                patterns.append("toggle")
+                st = getattr(tp, "ToggleState", None)
+                if st is not None:
+                    val = "on" if st == 1 else ("off" if st == 0 else "indeterminate")
+        except Exception:
+            pass
+        try:
+            sp = node.GetPattern(10010)  # SelectionItemPattern
+            if sp:
+                patterns.append("select")
+                if getattr(sp, "IsSelected", False) and not val:
+                    val = "selected"
+        except Exception:
+            pass
+        try:
+            ep = node.GetPattern(10005)  # ExpandCollapsePattern
+            if ep:
+                patterns.append("expand")
+        except Exception:
+            pass
+        try:
+            vp = node.GetPattern(10002)  # ValuePattern
+            if vp:
+                patterns.append("value")
+                v = getattr(vp, "Value", None)
+                if v:
+                    val = str(v).strip()[:120]
+        except Exception:
+            pass
+        try:
+            rvp = node.GetPattern(10003)  # RangeValuePattern (Sliders)
+            if rvp:
+                patterns.append("range")
+                if not val:
+                    val = str(round(float(getattr(rvp, "Value", 0)), 2))
+        except Exception:
+            pass
+        return (tuple(patterns), val)
+
+    def inspect_elements(
+        self,
+        *,
+        window_id: str | None = None,
+        max_elements: int = 120,
+        include_text: bool = False,
+        query: str = "",
+    ) -> tuple[WindowInfo | None, list[UIElementInfo]]:
         try:
             import uiautomation as auto
         except ImportError:
-            return None
+            return (None, [])
+
+        target_win: WindowInfo | None = None
+        if window_id:
+            self.ensure_window_ready(window_id)
+            target_win = self.get_window_by_id(window_id)
+            hwnd = self._parse_hwnd(window_id)
+        else:
+            fg = int(self._user32.GetForegroundWindow() or 0)
+            hwnd = fg if fg else None
+            if fg:
+                target_win = self._build_window_info(fg, fg, allow_minimized=False)
+
+        if target_win is not None and target_win.rect is not None:
+            tx, ty, tw, th = target_win.rect
+            mon = self.get_monitor_at_point(tx + tw // 2, ty + th // 2)
+            gx, gy, gw, gh = (mon.x, mon.y, mon.width, mon.height) if mon else self.get_monitor_geo(None)
+        else:
+            gx, gy, gw, gh = self.get_monitor_geo(None)
+
+        q_low = query.strip().lower()
+        results: list[UIElementInfo] = []
+        seen_keys: set[tuple[str, int, int]] = set()
 
         try:
             with auto.UIAutomationInitializerInThread():
-                root = auto.GetForegroundControl()
+                root = auto.ControlFromHandle(hwnd) if hwnd else auto.GetForegroundControl()
                 if root is None:
-                    return None
+                    root = auto.GetForegroundControl()
+                if root is None:
+                    return (target_win, [])
+
                 queue = [root]
                 visited = 0
-                best: tuple[str, int, int] | None = None
+                node_limit = 1800
+                child_limit = 100
 
-                while queue and visited < 260:
+                while queue and visited < node_limit and len(results) < max_elements:
                     node = queue.pop(0)
                     visited += 1
                     try:
-                        cname = (node.Name or "").strip()
-                        ctype = node.ControlTypeName
-                        if cname and ctype in _UIA_CLICKABLE_CONTROLS:
-                            low = cname.lower()
-                            if low == target or target in low:
-                                if not node.IsOffscreen:
-                                    rect = node.BoundingRectangle
-                                    w = rect.right - rect.left
-                                    h = rect.bottom - rect.top
-                                    if w > 4 and h > 4:
-                                        cx = int((rect.left + rect.right) / 2)
-                                        cy = int((rect.top + rect.bottom) / 2)
-                                        best = (cname, cx, cy)
-                                        if low == target:
-                                            break
                         children = node.GetChildren()
                         if children:
-                            queue.extend(children[:40])
+                            queue.extend(children[:child_limit])
+
+                        ctype = node.ControlTypeName or ""
+                        cname = (node.Name or "").strip()
+                        if not cname and ctype != "EditControl":
+                            continue
+                        if q_low and q_low not in cname.lower():
+                            continue
+                        if node.IsOffscreen:
+                            continue
+
+                        rect = node.BoundingRectangle
+                        rw = rect.right - rect.left
+                        rh = rect.bottom - rect.top
+                        if rw <= 4 or rh <= 4:
+                            continue
+
+                        is_interactive_role = ctype in _UIA_INTERACTIVE_ROLES
+                        patterns: tuple[str, ...] = ()
+                        val = ""
+
+                        if is_interactive_role:
+                            patterns, val = self._extract_uia_patterns_and_value(node)
+                        elif ctype in _UIA_CONTAINER_CANDIDATE_ROLES:
+                            patterns, val = self._extract_uia_patterns_and_value(node)
+                            is_compact_ribbon_group = (
+                                ctype == "GroupControl"
+                                and 1 <= len(cname) <= 24
+                                and 24 <= rw <= 220
+                                and 24 <= rh <= 160
+                            )
+                            if not patterns and not is_compact_ribbon_group and not (include_text and ctype == "TextControl"):
+                                if not (q_low and ctype in ("GroupControl", "CustomControl", "TextControl")):
+                                    continue
+                        else:
+                            continue
+
+                        cx = int((rect.left + rect.right) / 2)
+                        cy = int((rect.top + rect.bottom) / 2)
+                        dedup_key = (cname.lower(), cx // 8, cy // 8)
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+
+                        nx = max(0, min(1000, int(round((cx - gx) * 1000.0 / max(1, gw)))))
+                        ny = max(0, min(1000, int(round((cy - gy) * 1000.0 / max(1, gh)))))
+                        role_clean = ctype[:-7] if ctype.endswith("Control") else ctype
+                        ref_id = f"e{len(results) + 1}"
+                        results.append(
+                            UIElementInfo(
+                                ref=ref_id,
+                                name=cname or f"({role_clean})",
+                                role=role_clean,
+                                rect=(rect.left, rect.top, rw, rh),
+                                norm_center=(nx, ny),
+                                value=val,
+                                enabled=bool(getattr(node, "IsEnabled", True)),
+                                patterns=patterns,
+                            )
+                        )
                     except Exception:
                         continue
-
-                if best:
-                    matched_name, cx, cy = best
-                    if self.click(cx, cy, "left"):
-                        return matched_name
         except Exception:
+            pass
+
+        if not q_low:
+            self._last_inspect_refs = {e.ref: e for e in results}
+            self._last_inspect_window_id = target_win.id if target_win else None
+        else:
+            # Also merge query refs so ref lookup works right after filtered inspect
+            for e in results:
+                self._last_inspect_refs[e.ref] = e
+        return (target_win, results)
+
+    def click_element_by_name(self, name: str) -> str | None:
+        target = name.strip()
+        if not target or len(target) > 64:
             return None
-        return None
+        res = self.interact_element(name=target, action="click")
+        return str(res["element"]) if res else None
 
     # ---- Apps / URLs / Folders / Media / Terminal ----
 
@@ -850,6 +1201,23 @@ class WindowsBackend(DesktopBackend):
             self._spawn_detached(["explorer.exe", path])
         return msg
 
+    def launch_app(self, target: str) -> bool:
+        t = target.strip()
+        if not t:
+            return False
+        # URI schemes (ms-settings:, obsidian://, etc.) or direct paths
+        if "://" in t or t.startswith(("ms-settings:", "ms-screenclip:", "shell:")) or os.path.exists(t):
+            try:
+                os.startfile(t)  # type: ignore[attr-defined]
+                return True
+            except Exception:
+                return self._spawn_detached(["cmd", "/c", "start", "", t])
+        parts = shlex.split(t, posix=False)
+        exe = parts[0] if parts else t
+        if shutil.which(exe):
+            return self._spawn_detached(parts)
+        return self._spawn_detached(["cmd", "/c", "start", "", *parts])
+
     def open_or_focus_app(self, alias: str) -> str | None:
         for aliases, kw_match, launch_spec in _WIN_APP_CATALOG:
             if alias in aliases:
@@ -864,10 +1232,7 @@ class WindowsBackend(DesktopBackend):
                     else:
                         self._spawn_detached(["cmd", "/c", "start", "", "powershell.exe"])
                 elif isinstance(launch_spec, str):
-                    try:
-                        os.startfile(launch_spec)  # type: ignore[attr-defined]
-                    except Exception:
-                        self._spawn_detached(["cmd", "/c", "start", "", launch_spec])
+                    self.launch_app(launch_spec)
                 else:
                     self._spawn_detached(launch_spec)
                 return f"已打开 {aliases[0]}"
@@ -878,10 +1243,7 @@ class WindowsBackend(DesktopBackend):
             return self._spawn_detached(["wt.exe", "powershell.exe", "-NoExit", "-Command", cmd])
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
         try:
-            subprocess.Popen(
-                ["powershell.exe", "-NoExit", "-Command", cmd],
-                creationflags=flags,
-            )
+            subprocess.Popen(["powershell.exe", "-NoExit", "-Command", cmd], creationflags=flags)
             return True
         except Exception:
             return False

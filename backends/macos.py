@@ -1,4 +1,4 @@
-"""macOS desktop backend using Quartz (pyobjc) / mss+Pillow + pbcopy + AppleScript."""
+"""macOS Sky-class desktop backend using Quartz (pyobjc) / mss+Pillow + pbcopy/pbpaste + AppleScript AX."""
 
 from __future__ import annotations
 
@@ -8,9 +8,8 @@ import time
 from typing import Any
 
 from . import capture_region_jpeg_mss
-from .base import DesktopBackend, MonitorInfo, WindowInfo, is_skydive_window
+from .base import DesktopBackend, MonitorInfo, UIElementInfo, WindowInfo, is_skydive_window
 
-# macOS virtual keycodes (Carbon HIToolbox Events.h)
 _MAC_KEYCODES: dict[str, int] = {
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
     "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
@@ -59,11 +58,12 @@ _MAC_FOLDER_MAP: dict[str, tuple[str, str]] = {
 
 
 class MacOSBackend(DesktopBackend):
-    """macOS desktop backend using Quartz CGEvent (when pyobjc is installed) and AppleScript."""
+    """macOS Sky-class desktop backend using Quartz CGEvent + mss/Pillow + AppleScript AX."""
 
     platform_name = "macos"
 
     def __init__(self) -> None:
+        super().__init__()
         self._quartz: Any = None
         try:
             import Quartz  # type: ignore[import-not-found]
@@ -74,12 +74,7 @@ class MacOSBackend(DesktopBackend):
 
     @staticmethod
     def _osascript(script: str, timeout: float = 3.0) -> str:
-        res = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or "osascript failed")
         return res.stdout.strip()
@@ -87,6 +82,23 @@ class MacOSBackend(DesktopBackend):
     @staticmethod
     def _escape_applescript(s: str) -> str:
         return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    def _mod_flags(self, mods: list[str] | set[str]) -> int:
+        if self._quartz is None:
+            return 0
+        q = self._quartz
+        flags = 0
+        for m in mods:
+            ml = m.strip().lower()
+            if ml in ("ctrl", "control"):
+                flags |= q.kCGEventFlagMaskControl
+            elif ml in ("alt", "option"):
+                flags |= q.kCGEventFlagMaskAlternate
+            elif ml == "shift":
+                flags |= q.kCGEventFlagMaskShift
+            elif ml in ("super", "cmd", "meta", "win"):
+                flags |= q.kCGEventFlagMaskCommand
+        return flags
 
     # ---- Monitors & Screenshots ----
 
@@ -136,9 +148,22 @@ class MacOSBackend(DesktopBackend):
         monitor: int | None = None,
         max_width: int = 1280,
         quality: int = 75,
+        *,
+        window_id: str | None = None,
+        draw_cursor: bool = False,
     ) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
-        gx, gy, gw, gh = self.get_monitor_geo(monitor)
-        jpg, img_size = capture_region_jpeg_mss(gx, gy, gw, gh, max_width=max_width, quality=quality)
+        if window_id:
+            ready = self.ensure_window_ready(window_id)
+            if ready is None:
+                raise RuntimeError(f"无法获取目标窗口区域: {window_id}")
+            _, gx, gy, gw, gh = ready
+        else:
+            gx, gy, gw, gh = self.get_monitor_geo(monitor)
+
+        cursor = self.get_mouse_position() if draw_cursor else None
+        jpg, img_size = capture_region_jpeg_mss(
+            gx, gy, gw, gh, max_width=max_width, quality=quality, cursor_pos=cursor
+        )
         return jpg, (gx, gy, gw, gh), img_size
 
     # ---- Windows ----
@@ -171,6 +196,7 @@ class MacOSBackend(DesktopBackend):
                 if w < 40 or h < 40:
                     continue
                 wid = str(int(item.get("kCGWindowNumber", 0)))
+                pid = int(item.get("kCGWindowOwnerPID", 0))
                 rect = (int(b.get("X", 0)), int(b.get("Y", 0)), w, h)
                 wins.append(
                     WindowInfo(
@@ -179,24 +205,18 @@ class MacOSBackend(DesktopBackend):
                         title=title,
                         rect=rect,
                         is_active=(owner.lower() == front_app),
+                        pid=pid,
                     )
                 )
             return wins
 
-        # Fallback via System Events AppleScript
         try:
             out = self._osascript(
                 'tell application "System Events" to get name of every application process whose background only is false'
             )
             names = [n.strip() for n in out.split(",") if n.strip()]
             return [
-                WindowInfo(
-                    id=n,
-                    wm_class=n.lower(),
-                    title=n,
-                    rect=None,
-                    is_active=(n.lower() == front_app),
-                )
+                WindowInfo(id=n, wm_class=n.lower(), title=n, rect=None, is_active=(n.lower() == front_app))
                 for n in names
                 if not is_skydive_window(n, n)
             ]
@@ -262,32 +282,84 @@ class MacOSBackend(DesktopBackend):
         q.CGEventPost(q.kCGHIDEventTap, ev)
         return True
 
-    def click(self, x: int, y: int, button: str = "left") -> bool:
+    def click(
+        self,
+        x: int,
+        y: int,
+        button: str = "left",
+        modifiers: list[str] | None = None,
+    ) -> bool:
         if self._quartz is None:
             return False
         q = self._quartz
         pt = (float(x), float(y))
         self.move_mouse(x, y)
+        if button == "hover":
+            return True
         time.sleep(0.02)
+        flags = self._mod_flags(modifiers or [])
+
         if button == "right":
-            down_t, up_t, btn = q.kCGEventRightMouseDown, q.kCGEventRightMouseUp, q.kCGMouseButtonRight
-            clicks = 1
+            down_t, up_t, btn, clicks = q.kCGEventRightMouseDown, q.kCGEventRightMouseUp, q.kCGMouseButtonRight, 1
+        elif button == "middle":
+            down_t, up_t, btn, clicks = q.kCGEventOtherMouseDown, q.kCGEventOtherMouseUp, q.kCGMouseButtonCenter, 1
         elif button == "double":
-            down_t, up_t, btn = q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp, q.kCGMouseButtonLeft
-            clicks = 2
+            down_t, up_t, btn, clicks = q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp, q.kCGMouseButtonLeft, 2
         else:
-            down_t, up_t, btn = q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp, q.kCGMouseButtonLeft
-            clicks = 1
+            down_t, up_t, btn, clicks = q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp, q.kCGMouseButtonLeft, 1
 
         for c in range(1, clicks + 1):
             ev_d = q.CGEventCreateMouseEvent(None, down_t, pt, btn)
             ev_u = q.CGEventCreateMouseEvent(None, up_t, pt, btn)
+            if flags:
+                q.CGEventSetFlags(ev_d, flags)
+                q.CGEventSetFlags(ev_u, flags)
             q.CGEventSetIntegerValueField(ev_d, q.kCGMouseEventClickState, c)
             q.CGEventSetIntegerValueField(ev_u, q.kCGMouseEventClickState, c)
             q.CGEventPost(q.kCGHIDEventTap, ev_d)
             q.CGEventPost(q.kCGHIDEventTap, ev_u)
             if c < clicks:
                 time.sleep(0.05)
+        return True
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        button: str = "left",
+        duration_ms: int = 300,
+        steps: int = 24,
+    ) -> bool:
+        if self._quartz is None:
+            return False
+        q = self._quartz
+        if button == "right":
+            down_t, drag_t, up_t, btn = (
+                q.kCGEventRightMouseDown, q.kCGEventRightMouseDragged, q.kCGEventRightMouseUp, q.kCGMouseButtonRight
+            )
+        else:
+            down_t, drag_t, up_t, btn = (
+                q.kCGEventLeftMouseDown, q.kCGEventLeftMouseDragged, q.kCGEventLeftMouseUp, q.kCGMouseButtonLeft
+            )
+
+        self.move_mouse(x1, y1)
+        time.sleep(0.03)
+        q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, down_t, (float(x1), float(y1)), btn))
+
+        n_steps = max(2, min(200, int(steps)))
+        step_delay = max(0.004, (max(40, int(duration_ms)) / 1000.0) / n_steps)
+        try:
+            for i in range(1, n_steps + 1):
+                t = i / float(n_steps)
+                eased = t * t * (3.0 - 2.0 * t)
+                cx = float(x1 + (x2 - x1) * eased)
+                cy = float(y1 + (y2 - y1) * eased)
+                q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, drag_t, (cx, cy), btn))
+                time.sleep(step_delay)
+        finally:
+            q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, up_t, (float(x2), float(y2)), btn))
         return True
 
     def scroll(
@@ -305,14 +377,20 @@ class MacOSBackend(DesktopBackend):
         else:
             self.ensure_pointer_in_target_window()
         q = self._quartz
-        delta = -3 if direction == "down" else 3
         for _ in range(max(1, steps)):
-            ev = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitLine, 1, delta)
+            if direction in ("down", "up"):
+                delta = -3 if direction == "down" else 3
+                ev = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitLine, 1, delta)
+            elif direction in ("left", "right"):
+                hdelta = -3 if direction == "right" else 3
+                ev = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitLine, 2, 0, hdelta)
+            else:
+                return False
             q.CGEventPost(q.kCGHIDEventTap, ev)
             time.sleep(0.015)
         return True
 
-    # ---- Keyboard & Text ----
+    # ---- Keyboard, Clipboard & Text ----
 
     def send_key(self, combo: str) -> bool:
         raw = combo.strip()
@@ -328,22 +406,13 @@ class MacOSBackend(DesktopBackend):
 
         key_part = parts[-1]
         mods = set(parts[:-1])
+        kc = _MAC_KEYCODES.get(key_part)
+        if kc is None:
+            return False
 
         if self._quartz is not None:
-            kc = _MAC_KEYCODES.get(key_part)
-            if kc is None:
-                return False
             q = self._quartz
-            flags = 0
-            if "ctrl" in mods or "control" in mods:
-                flags |= q.kCGEventFlagMaskControl
-            if "alt" in mods or "option" in mods:
-                flags |= q.kCGEventFlagMaskAlternate
-            if "shift" in mods:
-                flags |= q.kCGEventFlagMaskShift
-            if "super" in mods or "cmd" in mods or "meta" in mods or "win" in mods:
-                flags |= q.kCGEventFlagMaskCommand
-
+            flags = self._mod_flags(mods)
             ev_d = q.CGEventCreateKeyboardEvent(None, kc, True)
             ev_u = q.CGEventCreateKeyboardEvent(None, kc, False)
             if flags:
@@ -353,10 +422,6 @@ class MacOSBackend(DesktopBackend):
             q.CGEventPost(q.kCGHIDEventTap, ev_u)
             return True
 
-        # Fallback via AppleScript System Events
-        kc = _MAC_KEYCODES.get(key_part)
-        if kc is None:
-            return False
         using_parts: list[str] = []
         if "ctrl" in mods or "control" in mods:
             using_parts.append("control down")
@@ -373,16 +438,117 @@ class MacOSBackend(DesktopBackend):
         except Exception:
             return False
 
-    def type_text(self, text: str) -> bool:
+    def get_clipboard(self) -> str:
+        try:
+            return subprocess.check_output(["pbpaste"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+        except Exception:
+            return ""
+
+    def set_clipboard(self, text: str) -> bool:
         try:
             proc = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             proc.communicate(input=text.encode("utf-8"), timeout=1.0)
+            return True
         except Exception:
             return False
+
+    def _type_unicode_quartz(self, text: str) -> bool:
+        if self._quartz is None:
+            return False
+        q = self._quartz
+        for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+            if ch == "\n":
+                self.send_key("Return")
+                continue
+            ev_d = q.CGEventCreateKeyboardEvent(None, 0, True)
+            ev_u = q.CGEventCreateKeyboardEvent(None, 0, False)
+            q.CGEventKeyboardSetUnicodeString(ev_d, len(ch), ch)
+            q.CGEventKeyboardSetUnicodeString(ev_u, len(ch), ch)
+            q.CGEventPost(q.kCGHIDEventTap, ev_d)
+            q.CGEventPost(q.kCGHIDEventTap, ev_u)
+            time.sleep(0.005)
+        return True
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        mode: str = "auto",
+        preserve_clipboard: bool = True,
+    ) -> bool:
+        if mode == "keystroke" and self._quartz is not None:
+            return self._type_unicode_quartz(text)
+        prev_clip = self.get_clipboard() if preserve_clipboard else None
+        if not self.set_clipboard(text):
+            return self._type_unicode_quartz(text)
         time.sleep(0.03)
-        return self.send_key("super+v")
+        ok = self.send_key("super+v")
+        if preserve_clipboard and prev_clip is not None:
+            time.sleep(0.08)
+            self.set_clipboard(prev_clip)
+        return ok
 
     # ---- Accessibility ----
+
+    def inspect_elements(
+        self,
+        *,
+        window_id: str | None = None,
+        max_elements: int = 120,
+        include_text: bool = False,
+        query: str = "",
+    ) -> tuple[WindowInfo | None, list[UIElementInfo]]:
+        if window_id:
+            self.ensure_window_ready(window_id)
+        gx, gy, gw, gh = self.get_monitor_geo(None)
+        script = f'''
+tell application "System Events"
+    set frontProc to first application process whose frontmost is true
+    set outList to ""
+    set cnt to 0
+    tell frontProc
+        repeat with e in entire contents of window 1
+            if cnt >= {int(max_elements)} then exit repeat
+            try
+                set r to role of e as text
+                set n to name of e
+                if n is not missing value and (n as text) is not "" then
+                    set p to position of e
+                    set s to size of e
+                    set outList to outList & r & "\\t" & (n as text) & "\\t" & (item 1 of p) & "," & (item 2 of p) & "," & (item 1 of s) & "," & (item 2 of s) & linefeed
+                    set cnt to cnt + 1
+                end if
+            end try
+        end repeat
+    end tell
+    return outList
+end tell
+'''
+        q_low = query.strip().lower()
+        results: list[UIElementInfo] = []
+        try:
+            raw = self._osascript(script, timeout=5.0)
+            for line in raw.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    continue
+                role, name, coords = parts[0], parts[1].strip(), parts[2]
+                if q_low and q_low not in name.lower():
+                    continue
+                nums = [int(float(v)) for v in coords.split(",")]
+                if len(nums) != 4 or nums[2] <= 4 or nums[3] <= 4:
+                    continue
+                x, y, w, h = nums
+                cx, cy = x + w // 2, y + h // 2
+                nx = max(0, min(1000, int(round((cx - gx) * 1000.0 / max(1, gw)))))
+                ny = max(0, min(1000, int(round((cy - gy) * 1000.0 / max(1, gh)))))
+                ref_id = f"e{len(results) + 1}"
+                results.append(UIElementInfo(ref=ref_id, name=name, role=role, rect=(x, y, w, h), norm_center=(nx, ny)))
+        except Exception:
+            pass
+        for e in results:
+            self._last_inspect_refs[e.ref] = e
+        return (None, results)
 
     def click_element_by_name(self, name: str) -> str | None:
         target = self._escape_applescript(name.strip())
@@ -429,6 +595,19 @@ return ""
         subprocess.Popen(["open", os.path.expanduser(raw_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return msg
 
+    def launch_app(self, target: str) -> bool:
+        t = target.strip()
+        if not t:
+            return False
+        try:
+            if "://" in t or os.path.exists(t):
+                subprocess.Popen(["open", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["open", "-a", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            return False
+
     def open_or_focus_app(self, alias: str) -> str | None:
         for aliases, app_name in _MAC_APP_CATALOG:
             if alias in aliases:
@@ -459,5 +638,4 @@ return ""
             return False
 
     def media_control(self, action: str) -> bool:
-        # macOS media keys are best controlled via AppleScript or Quartz NX_KEYTYPE
         return False
