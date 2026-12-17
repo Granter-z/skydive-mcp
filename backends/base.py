@@ -521,6 +521,24 @@ class DesktopBackend(ABC):
         """Launch any application, executable, or URI cleanly."""
         return False
 
+    # ---- Pre-Delivery Occlusion Check, Overlay & Emergency Release ----
+
+    def check_occlusion(self, window_id: str | None, x: int, y: int) -> tuple[bool, str]:
+        """Verify whether desktop pixel `(x, y)` is unoccluded and hits `window_id`."""
+        return (True, "")
+
+    def show_overlay(self, shapes: list[dict[str, Any]], ttl_ms: int = 4000) -> dict[str, Any]:
+        """Render non-activating, capture-excluded visual guide shapes on screen."""
+        return {"ok": False, "error": f"当前平台 ({self.platform_name}) 暂未实现透明覆层渲染"}
+
+    def clear_overlay(self) -> dict[str, Any]:
+        """Clear all active screen overlay annotations."""
+        return {"ok": True, "cleared": True}
+
+    def release_all_modifiers(self) -> None:
+        """Release any held modifier keys or mouse buttons on emergency stop."""
+        return None
+
     @abstractmethod
     def launch_terminal_command(self, cmd: str) -> bool:
         """Launch a fresh interactive terminal window running cmd."""

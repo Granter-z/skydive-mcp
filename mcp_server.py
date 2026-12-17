@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""SkyDive MCP Server v3.1 (Turbo) — Zero-API-key, OpenAI-SDK-speed cross-platform OS Eyes & Hands.
+"""SkyDive MCP Server v4.0 — A11y-First, Revision-Guarded, Anti-Self-Sight Desktop Control MCP.
 
-Speed architecture:
-- Atomic `desktop_batch`: Execute entire multi-step action sequences (launch -> wait -> click -> type ->
-  scroll -> drag -> click_element) in ONE single MCP tool call at native OS speed, returning the final
-  screenshot (with optional Set-of-Mark `[e1..eN]` boxes) in the same response. Cuts 5-10 LLM turns down to 1!
-- Set-of-Mark (`annotate=true`): Overlay numbered `[e1..eN]` tags on screenshots + return element refs in 1 turn.
-- Smart visual waits (`wait_for="screen_change" | "screen_stable"`): Instant pixel-diff polling (~10ms/frame)
-  replaces blind multi-second sleeps.
-- Sub-25ms hot paths: Thread-local persistent `mss`, O(1) HWND lookup, zero-sleep focus fast path,
-  single-syscall batched `KEYEVENTF_UNICODE` typing, lazy UIA pattern fetching.
-- Zero API Key / Zero external LLM calls: Driven directly by the calling Agent's own default model.
+Aligned with the Skydive Cross-Platform MCP Engineering Blueprint:
+- Compact 5-Tool Contract (tiny context overhead, zero API keys, driven by any Agent's own model):
+  1. `desktop_observe`: Single-IPC native A11y tree + semantic diff (`a11y_diff`, ~30ms, ZERO image tokens),
+     optional `hybrid` (A11y + JPEG + Set-of-Mark `[e1..eN]`), and `vision_zoom` (local region crop).
+     Mints monotonic `revision_id` and masks password fields + Spotlighting untrusted text delimiters.
+  2. `desktop_act`: Atomic single or batched actions guarded by `revision_id` race-check, Win32
+     `WindowFromPoint` pre-delivery occlusion check, deterministic high-risk `input_required` gate,
+     and automatic post-action verification (`verify_after="a11y_diff" | "pixel" | "hybrid" | "none"`).
+  3. `desktop_overlay`: Native click-through topmost screen annotations (circle/rect/arrow/toast, or by `ref`)
+     excluded from screen capture via Win32 `WDA_EXCLUDEFROMCAPTURE` (zero self-sight loop!).
+  4. `desktop_app_control`: Window lifecycle (`list`/`launch`/`focus`/`minimize`/`maximize`/`restore`/`close`/
+     `move_resize`/`open_url`) + session-level app access policy (`allow_apps`/`block_apps`/`click_only_apps`).
+  5. `desktop_emergency_stop`: Highest-priority abort — cancels batches, invalidates revisions, releases
+     held keys/buttons, and clears all overlays.
 """
 
 from __future__ import annotations
@@ -43,49 +47,106 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from backends import (  # noqa: E402
+    capture_region_jpeg_mss,
     get_backend,
     normalize_key_combo,
     region_visual_signature,
     signature_diff_ratio,
 )
+from desktop_state import get_state  # noqa: E402
 import fast_actions  # noqa: E402
 
-SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "skydive-mcp", "version": "3.1.0"}
+SUPPORTED_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+SERVER_INFO = {"name": "skydive-mcp", "version": "4.0.0"}
 
 TOOLS: list[dict[str, Any]] = [
     {
-        "name": "desktop_batch",
+        "name": "desktop_observe",
         "description": (
-            "FASTEST TOOL (OpenAI Computer-Use style): Execute an ordered sequence of desktop actions in ONE "
-            "single call at native OS speed (<10ms per action) instead of one LLM turn per click/type/scroll! "
-            "Optionally returns the updated screenshot (and Set-of-Mark [e1..eN] labels) in the same response. "
-            "PREFER desktop_batch whenever chaining 2+ actions (e.g. click search -> type -> press enter -> "
-            "wait screen_change -> screenshot; or like -> favorite -> scroll down -> screenshot)."
+            "Observe the active or target window/desktop and mint a `revision_id`. "
+            "FASTEST DEFAULT (`mode='a11y_diff'`): reads the native Accessibility Tree in ~30ms via single-IPC "
+            "and returns an ultra-compact text list or semantic DIFF vs `last_revision` (ZERO image tokens, "
+            "automatic password redaction, Spotlighting untrusted-data delimiters). "
+            "Use `mode='hybrid'` (A11y + JPEG + optional Set-of-Mark `annotate=true`) or `mode='vision_zoom'` "
+            "(high-res crop of `region={x,y,width,height}` in 0..1000) ONLY for Canvas/games/opaque visuals."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["a11y_diff", "hybrid", "vision_zoom"],
+                    "description": "Perception mode (default: 'a11y_diff' — fastest, text-only, zero vision tokens).",
+                    "default": "a11y_diff",
+                },
+                "target_app": {
+                    "type": "string",
+                    "description": "Optional window ID (0x...) or app/title keyword to focus & observe.",
+                    "default": "",
+                },
+                "last_revision": {
+                    "type": "string",
+                    "description": "Previous `revision_id` to compute a compact A11y diff against.",
+                    "default": "",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring filter on control names.",
+                    "default": "",
+                },
+                "region": {
+                    "type": "object",
+                    "description": "Normalized 0..1000 crop box `{x, y, width, height}` for mode='vision_zoom'.",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "width": {"type": "number"},
+                        "height": {"type": "number"},
+                    },
+                },
+                "annotate": {
+                    "type": "boolean",
+                    "description": "Overlay numbered Set-of-Mark `[e1..eN]` boxes on image when mode='hybrid' (default: false).",
+                    "default": False,
+                },
+                "include_text": {"type": "boolean", "default": False},
+                "max_elements": {"type": "integer", "default": 90, "minimum": 1, "maximum": 250},
+                "monitor": {"type": "integer", "minimum": 0},
+                "max_width": {"type": "integer", "default": 1024, "minimum": 320, "maximum": 2560},
+                "quality": {"type": "integer", "default": 72, "minimum": 20, "maximum": 95},
+                "draw_cursor": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "desktop_act",
+        "description": (
+            "Execute one or an atomic batch of desktop actions guarded by `revision_id` anti-race checks, "
+            "pre-delivery Win32 occlusion checks (`WindowFromPoint`), deterministic high-risk confirmation gates, "
+            "and automatic post-action verification (`verify_after='a11y_diff'` returns the compact A11y diff + "
+            "new `revision_id` in the SAME turn — zero extra observe round-trips!). "
+            "Action ops: 'click_element' (by ref or name, PREFERRED), 'click', 'drag', 'type' (batched Unicode "
+            "keystrokes or clipboard), 'key', 'scroll' (4-way), 'wait' (screen_change/screen_stable/window/element/delay), "
+            "'clipboard' (get/set), 'command' (<15ms local macro)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "actions": {
                     "type": "array",
-                    "description": (
-                        "Ordered action objects. Each has `op` in: "
-                        "'click', 'drag', 'type', 'key', 'scroll', 'click_element', 'window', 'wait', 'clipboard', 'command', "
-                        "plus the same fields as the corresponding single tool."
-                    ),
+                    "description": "Ordered list of 1..40 action objects, each with `op` and op-specific fields.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "op": {
                                 "type": "string",
                                 "enum": [
+                                    "click_element",
                                     "click",
                                     "drag",
                                     "type",
                                     "key",
                                     "scroll",
-                                    "click_element",
-                                    "window",
                                     "wait",
                                     "clipboard",
                                     "command",
@@ -97,295 +158,106 @@ TOOLS: list[dict[str, Any]] = [
                     "minItems": 1,
                     "maxItems": 40,
                 },
-                "window_id": {
+                "revision_id": {
                     "type": "string",
-                    "description": "Default target window ID inherited by all steps (auto-binds if a wait(window) step finds one).",
+                    "description": "Revision handle from `desktop_observe` to prevent stale/race clicks.",
+                    "default": "",
+                },
+                "target_app": {
+                    "type": "string",
+                    "description": "Optional window ID (0x...) or app/title keyword to lock focus onto.",
+                    "default": "",
                 },
                 "coord_space": {
                     "type": "string",
-                    "enum": ["monitor", "window"],
-                    "description": "Default coordinate space inherited by click/drag/scroll steps (default: 'monitor').",
-                    "default": "monitor",
+                    "enum": ["window", "monitor"],
+                    "description": "Coordinate space for normalized 0..1000 points (default: 'window' when target window is active, else 'monitor').",
+                    "default": "window",
                 },
-                "stop_on_error": {
+                "check_occlusion": {
                     "type": "boolean",
-                    "description": "Abort remaining actions if a step fails (default: true).",
+                    "description": "Run pre-delivery occlusion check via WindowFromPoint before clicks (default: true).",
                     "default": True,
                 },
-                "screenshot_after": {
-                    "type": "boolean",
-                    "description": "Capture and return the resulting screenshot in this same response (default: true).",
-                    "default": True,
+                "verify_after": {
+                    "type": "string",
+                    "enum": ["a11y_diff", "pixel", "hybrid", "none"],
+                    "description": "Automatic post-action verification returned in this same response (default: 'a11y_diff').",
+                    "default": "a11y_diff",
                 },
-                "annotate": {
+                "settle_ms": {"type": "integer", "default": 80, "minimum": 0, "maximum": 3000},
+                "stop_on_error": {"type": "boolean", "default": True},
+                "confirm_dangerous": {
                     "type": "boolean",
-                    "description": "Overlay Set-of-Mark [e1..eN] tags and return element refs on screenshot_after (default: false).",
+                    "description": "Explicit user approval for high-risk actions flagged with `input_required` (default: false).",
                     "default": False,
                 },
-                "settle_ms": {
-                    "type": "integer",
-                    "description": "Brief settle delay in ms before capturing screenshot_after (default: 100).",
-                    "default": 100,
-                    "minimum": 0,
-                    "maximum": 3000,
-                },
-                "max_width": {"type": "integer", "default": 1024, "minimum": 320, "maximum": 2560},
-                "quality": {"type": "integer", "default": 72, "minimum": 20, "maximum": 95},
             },
             "required": ["actions"],
         },
     },
     {
-        "name": "desktop_screenshot",
+        "name": "desktop_overlay",
         "description": (
-            "Capture a live desktop screenshot (~20ms) of a monitor OR cropped to a specific window_id. "
-            "Set `annotate=true` for Set-of-Mark mode: overlays numbered `[e1..eN]` bounding boxes directly on "
-            "the image and returns their exact element list so you can click by `ref` without guessing pixels."
+            "Draw Skydive-style click-through visual annotations (circle, rect, arrow, toast) directly on the user's "
+            "physical screen without stealing focus. Excluded from screen capture via Win32 WDA_EXCLUDEFROMCAPTURE "
+            "so the AI never sees its own overlay. Pass `ref` (e.g. 'e4') on any shape to highlight an element directly."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "monitor": {"type": "integer", "minimum": 0},
-                "window_id": {"type": "string", "description": "Optional window ID to focus and crop capture to."},
-                "annotate": {
-                    "type": "boolean",
-                    "description": "Draw Set-of-Mark [e1..eN] tags on visible interactive UI elements and return ref map (default: false).",
-                    "default": False,
+                "shapes": {
+                    "type": "array",
+                    "description": "Shapes to draw: {type: 'circle'|'rect'|'arrow'|'toast', ref?, x?, y?, x2?, y2?, width?, height?, radius?, text?, color?}.",
+                    "items": {"type": "object"},
+                    "default": [],
                 },
-                "max_elements": {"type": "integer", "default": 60, "minimum": 1, "maximum": 150},
-                "max_width": {"type": "integer", "default": 1024, "minimum": 320, "maximum": 2560},
-                "quality": {"type": "integer", "default": 72, "minimum": 20, "maximum": 95},
-                "draw_cursor": {"type": "boolean", "default": False},
-            },
-        },
-    },
-    {
-        "name": "desktop_inspect",
-        "description": (
-            "Inspect the live semantic UI accessibility tree of the active or target window "
-            "(Windows UIA / Linux AT-SPI2 / macOS AX). Returns interactive controls with short `ref` IDs "
-            "(e1, e2, ...), roles, localized names, and 0..1000 centers."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "window_id": {"type": "string"},
-                "query": {"type": "string", "default": ""},
-                "max_elements": {"type": "integer", "default": 100, "minimum": 1, "maximum": 300},
-                "include_text": {"type": "boolean", "default": False},
-                "include_patterns": {
-                    "type": "boolean",
-                    "description": "Also query UIA/AX patterns & values (slower; default: false for max speed).",
-                    "default": False,
-                },
-            },
-        },
-    },
-    {
-        "name": "desktop_click",
-        "description": (
-            "Click or hover at screen coordinates (0..1000 normalized by default). Supports left/double/right/middle/hover, "
-            "modifiers, window_id focus-lock, and optional `screenshot_after=true` to avoid an extra round-trip."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "x": {"type": "number"},
-                "y": {"type": "number"},
-                "button": {"type": "string", "enum": ["left", "double", "right", "middle", "hover"], "default": "left"},
-                "modifiers": {"type": "array", "items": {"type": "string", "enum": ["ctrl", "shift", "alt", "super"]}},
+                "ttl_ms": {"type": "integer", "default": 4000, "minimum": 100, "maximum": 60000},
+                "clear": {"type": "boolean", "description": "Clear all active overlays immediately.", "default": False},
+                "target_app": {"type": "string", "default": ""},
+                "coord_space": {"type": "string", "enum": ["window", "monitor"], "default": "window"},
                 "normalized": {"type": "boolean", "default": True},
-                "coord_space": {"type": "string", "enum": ["monitor", "window"], "default": "monitor"},
-                "monitor": {"type": "integer", "minimum": 0},
-                "window_id": {"type": "string"},
-                "screenshot_after": {"type": "boolean", "default": False},
-                "annotate": {"type": "boolean", "default": False},
-                "settle_ms": {"type": "integer", "default": 120, "minimum": 0, "maximum": 3000},
             },
-            "required": ["x", "y"],
         },
     },
     {
-        "name": "desktop_drag",
+        "name": "desktop_app_control",
         "description": (
-            "Smoothly press and drag from (x1, y1) to (x2, y2). Essential for drawing (Paint/Figma), "
-            "moving sliders, dragging windows by titlebar, drag-and-drop, and text selection."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "x1": {"type": "number"},
-                "y1": {"type": "number"},
-                "x2": {"type": "number"},
-                "y2": {"type": "number"},
-                "button": {"type": "string", "enum": ["left", "right"], "default": "left"},
-                "duration_ms": {"type": "integer", "default": 180, "minimum": 30, "maximum": 5000},
-                "steps": {"type": "integer", "default": 16, "minimum": 2, "maximum": 200},
-                "normalized": {"type": "boolean", "default": True},
-                "coord_space": {"type": "string", "enum": ["monitor", "window"], "default": "monitor"},
-                "monitor": {"type": "integer", "minimum": 0},
-                "window_id": {"type": "string"},
-                "screenshot_after": {"type": "boolean", "default": False},
-            },
-            "required": ["x1", "y1", "x2", "y2"],
-        },
-    },
-    {
-        "name": "desktop_click_element",
-        "description": (
-            "Interact with a visible UI control by `ref` (from desktop_inspect or annotated screenshot) or `name` "
-            "(+ optional `role`/`index`). Supports click, double, right, hover, focus, set_value."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string"},
-                "ref": {"type": "string"},
-                "role": {"type": "string"},
-                "index": {"type": "integer", "default": 0, "minimum": 0},
-                "action": {"type": "string", "enum": ["click", "double", "right", "hover", "focus", "set_value"], "default": "click"},
-                "value": {"type": "string"},
-                "window_id": {"type": "string"},
-                "screenshot_after": {"type": "boolean", "default": False},
-                "annotate": {"type": "boolean", "default": False},
-                "settle_ms": {"type": "integer", "default": 120, "minimum": 0, "maximum": 3000},
-            },
-        },
-    },
-    {
-        "name": "desktop_type",
-        "description": (
-            "Ultra-fast dual-mode UTF-8 typing (<3ms batched KEYEVENTF_UNICODE keystrokes OR clipboard-preserving paste). "
-            "Works in apps that block/hijack Ctrl+V (Calculator, Paint, password fields) and handles Emoji/CJK/newlines."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "mode": {"type": "string", "enum": ["auto", "keystroke", "clipboard"], "default": "auto"},
-                "press_enter": {"type": "boolean", "default": False},
-                "preserve_clipboard": {"type": "boolean", "default": True},
-                "window_id": {"type": "string"},
-                "screenshot_after": {"type": "boolean", "default": False},
-                "settle_ms": {"type": "integer", "default": 120, "minimum": 0, "maximum": 3000},
-            },
-            "required": ["text"],
-        },
-    },
-    {
-        "name": "desktop_key",
-        "description": "Send a key or hotkey combo (e.g. 'Return', 'Escape', 'ctrl+l', 'ctrl+c', 'super+r', 'Down', 'Up', 'z', 'c').",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "combo": {"type": "string"},
-                "repeat": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
-                "window_id": {"type": "string"},
-                "screenshot_after": {"type": "boolean", "default": False},
-                "settle_ms": {"type": "integer", "default": 120, "minimum": 0, "maximum": 3000},
-            },
-            "required": ["combo"],
-        },
-    },
-    {
-        "name": "desktop_scroll",
-        "description": "Fast 4-way scroll ('down', 'up', 'left', 'right') in the target window or at an optional coordinate.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "direction": {"type": "string", "enum": ["down", "up", "left", "right"]},
-                "steps": {"type": "integer", "default": 6, "minimum": 1, "maximum": 20},
-                "x": {"type": "number"},
-                "y": {"type": "number"},
-                "coord_space": {"type": "string", "enum": ["monitor", "window"], "default": "monitor"},
-                "monitor": {"type": "integer", "minimum": 0},
-                "window_id": {"type": "string"},
-                "screenshot_after": {"type": "boolean", "default": False},
-                "settle_ms": {"type": "integer", "default": 150, "minimum": 0, "maximum": 3000},
-            },
-            "required": ["direction"],
-        },
-    },
-    {
-        "name": "desktop_windows",
-        "description": (
-            "Full desktop window & app orchestration: list, focus, launch (any app/exe/CLI/URI), open_url, "
-            "minimize, maximize, restore, close, or move_resize."
+            "Manage desktop applications, windows, and session security policies: "
+            "'list' (all windows & monitors with is_minimized/is_maximized/pid), 'launch' (any app/exe/CLI/URI), "
+            "'focus', 'minimize', 'maximize', 'restore', 'close', 'move_resize', 'open_url', or 'policy' "
+            "(inspect/configure allow_apps, block_apps, click_only_apps)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "focus", "launch", "open_url", "minimize", "maximize", "restore", "close", "move_resize"],
+                    "enum": ["list", "launch", "focus", "minimize", "maximize", "restore", "close", "move_resize", "open_url", "policy"],
                 },
                 "target": {"type": "string", "default": ""},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "width": {"type": "integer"},
                 "height": {"type": "integer"},
+                "allow_apps": {"type": "array", "items": {"type": "string"}},
+                "block_apps": {"type": "array", "items": {"type": "string"}},
+                "click_only_apps": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["action"],
         },
     },
     {
-        "name": "desktop_clipboard",
-        "description": "Read ('get') or write ('set') UTF-8 text on the system clipboard.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["get", "set"]},
-                "text": {"type": "string"},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "desktop_wait",
+        "name": "desktop_emergency_stop",
         "description": (
-            "Smart fast synchronization: 'screen_change' (returns the instant pixels change after navigation/click), "
-            "'screen_stable' (returns when page/animation stops changing), 'window' (poll for window title), "
-            "'element' (poll for UI control), or fixed 'delay'."
+            "Highest-priority instant kill switch: cancels in-flight desktop_act batches, invalidates all "
+            "prior revision_ids, releases stuck modifier keys/mouse buttons, and clears all screen overlays."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "wait_for": {
-                    "type": "string",
-                    "enum": ["delay", "window", "element", "screen_change", "screen_stable"],
-                    "default": "delay",
-                },
-                "target": {"type": "string", "default": ""},
-                "timeout_ms": {"type": "integer", "default": 3000, "minimum": 50, "maximum": 30000},
-                "stable_ms": {
-                    "type": "integer",
-                    "description": "Consecutive unchanged ms required for wait_for='screen_stable' (default: 350).",
-                    "default": 350,
-                    "minimum": 100,
-                    "maximum": 5000,
-                },
-                "threshold": {
-                    "type": "number",
-                    "description": "Normalized pixel-diff threshold 0.005..0.5 for screen_change/screen_stable (default: 0.015).",
-                    "default": 0.015,
-                },
-                "window_id": {"type": "string"},
-                "monitor": {"type": "integer", "minimum": 0},
+                "reason": {"type": "string", "default": "user_requested"},
             },
-        },
-    },
-    {
-        "name": "desktop_command",
-        "description": (
-            "Execute common desktop macros locally in <15ms with ZERO API keys (open apps/URLs/site searches, "
-            "scroll, shortcuts, media). Unmatched tasks return immediately so your own model uses desktop_batch."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-            },
-            "required": ["command"],
         },
     },
 ]
@@ -395,41 +267,9 @@ def _text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-def _resolve_geo(coord_space: str, monitor: int | None, window_id: str | None) -> tuple[int, int, int, int]:
-    backend = get_backend()
-    if coord_space == "window":
-        if window_id:
-            w = backend.get_window_by_id(window_id)
-            if w is None or w.rect is None:
-                raise RuntimeError(f"无法获取窗口坐标区域: {window_id}")
-            return w.rect
-        top = backend.get_top_target_window()
-        if top is None:
-            raise RuntimeError("未找到活动目标窗口")
-        return (top[1], top[2], top[3], top[4])
-    return backend.get_monitor_geo(monitor)
-
-
-def _map_point(
-    x: float,
-    y: float,
-    normalized: bool,
-    monitor: int | None,
-    coord_space: str = "monitor",
-    window_id: str | None = None,
-) -> tuple[int, int]:
-    if not normalized:
-        return int(round(x)), int(round(y))
-    gx, gy, gw, gh = _resolve_geo(coord_space, monitor, window_id)
-    nx = max(0.0, min(1000.0, float(x)))
-    ny = max(0.0, min(1000.0, float(y)))
-    sx = int(round(gx + (nx / 1000.0) * gw))
-    sy = int(round(gy + (ny / 1000.0) * gh))
-    return sx, sy
-
-
-def _resolve_window_id_arg(target: str) -> str | None:
-    t = target.strip()
+def _resolve_target_window(target_app: str) -> str | None:
+    """Resolve explicit window ID or app/title keyword to a concrete window ID."""
+    t = target_app.strip()
     if not t:
         return None
     if t.lower().startswith("0x") or t.isdigit():
@@ -441,347 +281,647 @@ def _resolve_window_id_arg(target: str) -> str | None:
     return None
 
 
-def _capture_payload(
-    *,
-    monitor: int | None = None,
-    window_id: str | None = None,
-    max_width: int = 1024,
-    quality: int = 72,
-    draw_cursor: bool = False,
-    annotate: bool = False,
-    max_elements: int = 60,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Capture screenshot (with optional Set-of-Mark annotations) returning (image_block, meta_dict)."""
+def _get_active_geo(coord_space: str, monitor: int | None, window_id: str | None) -> tuple[int, int, int, int]:
     backend = get_backend()
-    t0 = time.monotonic()
-    elems = []
-    if annotate:
-        _, elems = backend.inspect_elements(
-            window_id=window_id,
-            max_elements=max(1, min(150, max_elements)),
-            include_text=False,
-            include_patterns=False,
-        )
+    if coord_space == "window":
+        if window_id:
+            w = backend.get_window_by_id(window_id)
+            if w is not None and w.rect is not None:
+                return w.rect
+        top = backend.get_top_target_window()
+        if top is not None:
+            return (top[1], top[2], top[3], top[4])
+    return backend.get_monitor_geo(monitor)
 
-    jpg, geo, img_size = backend.capture_monitor_jpeg(
+
+def _map_point(
+    x: float,
+    y: float,
+    *,
+    normalized: bool,
+    coord_space: str,
+    monitor: int | None,
+    window_id: str | None,
+) -> tuple[int, int]:
+    if not normalized:
+        return int(round(x)), int(round(y))
+    gx, gy, gw, gh = _get_active_geo(coord_space, monitor, window_id)
+    nx = max(0.0, min(1000.0, float(x)))
+    ny = max(0.0, min(1000.0, float(y)))
+    return (int(round(gx + (nx / 1000.0) * gw)), int(round(gy + (ny / 1000.0) * gh)))
+
+
+# ---- 1. desktop_observe ----
+
+
+def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
+    backend = get_backend()
+    state = get_state()
+
+    mode = str(args.get("mode", "a11y_diff")).lower().strip()
+    if mode not in ("a11y_diff", "hybrid", "vision_zoom"):
+        return _text_result(f"不支持的 observe mode: {mode}", is_error=True)
+
+    target_app = str(args.get("target_app") or "").strip()
+    last_revision = str(args.get("last_revision") or "").strip() or None
+    query = str(args.get("query") or "").strip()
+    include_text = bool(args.get("include_text", False))
+    max_elements = max(1, min(250, int(args.get("max_elements", 90))))
+    mon_raw = args.get("monitor")
+    monitor = int(mon_raw) if mon_raw is not None else None
+    max_width = max(320, min(2560, int(args.get("max_width", 1024))))
+    quality = max(20, min(95, int(args.get("quality", 72))))
+    annotate = bool(args.get("annotate", False))
+    draw_cursor = bool(args.get("draw_cursor", False))
+
+    t0 = time.monotonic()
+    wid = _resolve_target_window(target_app) if target_app else None
+    if target_app and not wid:
+        return _text_result(f"未找到目标应用或窗口: {target_app}", is_error=True)
+
+    if wid:
+        backend.ensure_window_ready(wid)
+
+    win, elems = backend.inspect_elements(
+        window_id=wid,
+        max_elements=max_elements,
+        include_text=include_text,
+        include_patterns=False,
+        query=query,
+    )
+    if win is not None:
+        allowed, reason = state.check_app_allowed(win.wm_class, win.title)
+        if not allowed:
+            return _text_result(reason, is_error=True)
+
+    geo = win.rect if (win and win.rect) else backend.get_monitor_geo(monitor)
+    snap = state.record_observation(win, geo, elems)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+    text_tree, is_diff = state.format_a11y_output(snap, last_revision=last_revision, elapsed_ms=elapsed_ms)
+
+    if mode == "a11y_diff":
+        return _text_result(text_tree)
+
+    content: list[dict[str, Any]] = []
+    if mode == "vision_zoom":
+        reg = args.get("region")
+        if not isinstance(reg, dict):
+            return _text_result("vision_zoom 模式必须提供 region={x, y, width, height} (0..1000 归一化)", is_error=True)
+        rx = max(0.0, min(990.0, float(reg.get("x", 0))))
+        ry = max(0.0, min(990.0, float(reg.get("y", 0))))
+        rw = max(10.0, min(1000.0 - rx, float(reg.get("width", 400))))
+        rh = max(10.0, min(1000.0 - ry, float(reg.get("height", 400))))
+        gx, gy, gw, gh = geo
+        cx = int(round(gx + (rx / 1000.0) * gw))
+        cy = int(round(gy + (ry / 1000.0) * gh))
+        cw = max(32, int(round((rw / 1000.0) * gw)))
+        ch = max(32, int(round((rh / 1000.0) * gh)))
+        cursor = backend.get_mouse_position() if draw_cursor else None
+        jpg, img_sz = capture_region_jpeg_mss(
+            cx, cy, cw, ch, max_width=max_width, quality=min(92, max(quality, 82)), cursor_pos=cursor
+        )
+        content.append({"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"})
+        zoom_note = (
+            f"ZOOM_GEO_PX: ({cx},{cy},{cw},{ch}) | IMG: {img_sz[0]}x{img_sz[1]} | "
+            f"TOTAL_MS: {int((time.monotonic() - t0) * 1000)}"
+        )
+        content.append({"type": "text", "text": f"{zoom_note}\n{text_tree}"})
+        return {"content": content, "isError": False}
+
+    # mode == "hybrid"
+    jpg, cap_geo, img_sz = backend.capture_monitor_jpeg(
         monitor,
         max_width,
         quality,
-        window_id=window_id,
+        window_id=win.id if win else wid,
         draw_cursor=draw_cursor,
-        annotations=elems if annotate else None,
+        annotations=elems[:60] if annotate else None,
     )
-    b64 = base64.b64encode(jpg).decode("ascii")
-    top = backend.get_top_target_window()
-    meta: dict[str, Any] = {
-        "platform": backend.platform_name,
-        "capture_scope": f"window:{window_id}" if window_id else "monitor",
-        "monitor_geo": {"x": geo[0], "y": geo[1], "width": geo[2], "height": geo[3]},
-        "image_size": {"width": img_size[0], "height": img_size[1]},
-        "capture_ms": int((time.monotonic() - t0) * 1000),
-        "coordinate_system": (
-            "0..1000 normalized on this window (use coord_space='window')"
-            if window_id
-            else "0..1000 normalized on this monitor_geo"
-        ),
-        "top_target_window": (
-            {"id": top[0], "x": top[1], "y": top[2], "width": top[3], "height": top[4]}
-            if top is not None
-            else None
-        ),
-        "monitors": [m.to_dict() for m in backend.list_monitors()],
-    }
-    if annotate:
-        meta["annotated_elements"] = [
-            {"ref": e.ref, "role": e.role, "name": e.name, "center": {"x": e.norm_center[0], "y": e.norm_center[1]}}
-            for e in elems
-        ]
-    return ({"type": "image", "data": b64, "mimeType": "image/jpeg"}, meta)
-
-
-def _maybe_attach_screenshot(res: dict[str, Any], args: dict[str, Any], *, window_id: str | None = None) -> dict[str, Any]:
-    if res.get("isError") or not bool(args.get("screenshot_after", False)):
-        return res
-    settle_ms = max(0, min(3000, int(args.get("settle_ms", 120))))
-    if settle_ms > 0:
-        time.sleep(settle_ms / 1000.0)
-    mon_raw = args.get("monitor")
-    monitor = int(mon_raw) if mon_raw is not None else None
-    wid = window_id or (str(args.get("window_id") or "").strip() or None)
-    img_block, meta = _capture_payload(
-        monitor=monitor,
-        window_id=wid,
-        max_width=max(320, min(2560, int(args.get("max_width", 1024)))),
-        quality=max(20, min(95, int(args.get("quality", 72)))),
-        annotate=bool(args.get("annotate", False)),
+    content.append({"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"})
+    hybrid_note = (
+        f"HYBRID_CAPTURE: {cap_geo[2]}x{cap_geo[3]} -> {img_sz[0]}x{img_sz[1]} | "
+        f"ANNOTATED={annotate} | TOTAL_MS={int((time.monotonic() - t0) * 1000)}"
     )
-    res["content"] = [img_block, *res["content"], {"type": "text", "text": json.dumps({"screen": meta}, ensure_ascii=False)}]
-    return res
+    content.append({"type": "text", "text": f"{hybrid_note}\n{text_tree}"})
+    return {"content": content, "isError": False}
 
 
-def _handle_desktop_screenshot(args: dict[str, Any]) -> dict[str, Any]:
-    mon_raw = args.get("monitor")
-    monitor = int(mon_raw) if mon_raw is not None else None
-    window_id = str(args.get("window_id") or "").strip() or None
-    max_width = max(320, min(2560, int(args.get("max_width", 1024))))
-    quality = max(20, min(95, int(args.get("quality", 72))))
-    draw_cursor = bool(args.get("draw_cursor", False))
-    annotate = bool(args.get("annotate", False))
-    max_elements = max(1, min(150, int(args.get("max_elements", 60))))
-
-    img_block, meta = _capture_payload(
-        monitor=monitor,
-        window_id=window_id,
-        max_width=max_width,
-        quality=quality,
-        draw_cursor=draw_cursor,
-        annotate=annotate,
-        max_elements=max_elements,
-    )
-    return {
-        "content": [img_block, {"type": "text", "text": json.dumps(meta, ensure_ascii=False)}],
-        "isError": False,
-    }
+# ---- 2. desktop_act ----
 
 
-def _handle_desktop_inspect(args: dict[str, Any]) -> dict[str, Any]:
+def _exec_wait(step: dict[str, Any], active_wid: str | None) -> tuple[bool, Any, str | None]:
     backend = get_backend()
-    window_id = str(args.get("window_id") or "").strip() or None
-    query = str(args.get("query") or "").strip()
-    max_elements = max(1, min(300, int(args.get("max_elements", 100))))
-    include_text = bool(args.get("include_text", False))
-    include_patterns = bool(args.get("include_patterns", False))
+    wait_for = str(step.get("wait_for", "delay")).lower().strip()
+    target = str(step.get("target") or "").strip()
+    timeout_ms = max(50, min(30000, int(step.get("timeout_ms", 3000))))
+    t0 = time.monotonic()
+    deadline = t0 + (timeout_ms / 1000.0)
+
+    if wait_for == "delay":
+        time.sleep(timeout_ms / 1000.0)
+        return (True, {"waited_ms": int((time.monotonic() - t0) * 1000)}, active_wid)
+
+    if wait_for == "window":
+        tl = target.lower()
+        while time.monotonic() < deadline:
+            if get_state().cancel_event.is_set():
+                return (False, "已被急停中断", active_wid)
+            for w in backend.list_windows():
+                if tl in w.wm_class or tl in w.title.lower():
+                    return (True, {"found": True, "window": w.to_dict(), "ms": int((time.monotonic() - t0) * 1000)}, w.id)
+            time.sleep(0.08)
+        return (False, f"等待窗口超时 ({timeout_ms}ms): {target}", active_wid)
+
+    if wait_for == "element":
+        while time.monotonic() < deadline:
+            if get_state().cancel_event.is_set():
+                return (False, "已被急停中断", active_wid)
+            _, elems = backend.inspect_elements(window_id=active_wid, max_elements=15, include_text=True, query=target)
+            if elems:
+                return (True, {"found": True, "element": elems[0].name, "ms": int((time.monotonic() - t0) * 1000)}, active_wid)
+            time.sleep(0.1)
+        return (False, f"等待控件超时 ({timeout_ms}ms): {target}", active_wid)
+
+    if wait_for in ("screen_change", "screen_stable"):
+        threshold = max(0.003, min(0.5, float(step.get("threshold", 0.015))))
+        w = backend.get_window_by_id(active_wid) if active_wid else None
+        geo = w.rect if (w and w.rect) else backend.get_monitor_geo(None)
+        base_sig = region_visual_signature(*geo)
+
+        if wait_for == "screen_change":
+            while time.monotonic() < deadline:
+                if get_state().cancel_event.is_set():
+                    return (False, "已被急停中断", active_wid)
+                time.sleep(0.06)
+                diff = signature_diff_ratio(base_sig, region_visual_signature(*geo))
+                if diff >= threshold:
+                    return (True, {"changed": True, "diff": round(diff, 4), "ms": int((time.monotonic() - t0) * 1000)}, active_wid)
+            return (True, {"changed": False, "ms": int((time.monotonic() - t0) * 1000)}, active_wid)
+
+        stable_s = max(0.1, min(5.0, int(step.get("stable_ms", 300)) / 1000.0))
+        prev_sig = base_sig
+        stable_since = time.monotonic()
+        while time.monotonic() < deadline:
+            if get_state().cancel_event.is_set():
+                return (False, "已被急停中断", active_wid)
+            time.sleep(0.06)
+            cur_sig = region_visual_signature(*geo)
+            if signature_diff_ratio(prev_sig, cur_sig) >= threshold:
+                prev_sig = cur_sig
+                stable_since = time.monotonic()
+            elif (time.monotonic() - stable_since) >= stable_s:
+                return (True, {"stable": True, "ms": int((time.monotonic() - t0) * 1000)}, active_wid)
+        return (True, {"stable": False, "ms": int((time.monotonic() - t0) * 1000)}, active_wid)
+
+    return (False, f"不支持的 wait_for: {wait_for}", active_wid)
+
+
+def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
+    backend = get_backend()
+    state = get_state()
+    state.clear_cancel()
+
+    actions = args.get("actions")
+    if not isinstance(actions, list) or not actions:
+        return _text_result("actions 必须为非空数组", is_error=True)
+
+    revision_id = str(args.get("revision_id") or "").strip() or None
+    target_app = str(args.get("target_app") or "").strip()
+    coord_space = str(args.get("coord_space", "window")).lower().strip()
+    check_occ = bool(args.get("check_occlusion", True))
+    verify_after = str(args.get("verify_after", "a11y_diff")).lower().strip()
+    settle_ms = max(0, min(3000, int(args.get("settle_ms", 80))))
+    stop_on_error = bool(args.get("stop_on_error", True))
+    confirm_dangerous = bool(args.get("confirm_dangerous", False))
+
+    # Resolve target window (explicit target_app > snapshot's window > current top window)
+    active_wid = _resolve_target_window(target_app) if target_app else None
+    if target_app and not active_wid:
+        return _text_result(f"未找到目标应用/窗口: {target_app}", is_error=True)
+
+    snap_ref = state.get_snapshot(revision_id) if revision_id else state.get_snapshot(None)
+    if active_wid is None and snap_ref is not None and snap_ref.window_id != "desktop":
+        if backend.get_window_by_id(snap_ref.window_id) is not None:
+            active_wid = snap_ref.window_id
+
+    # 1. Anti-Race Revision Guard (Section 1.4 & 2.3)
+    top_now = backend.get_top_target_window()
+    current_fg_id = top_now[0] if top_now else None
+    rev_ok, rev_msg = state.validate_revision(revision_id, current_window_id=active_wid or current_fg_id)
+    if not rev_ok:
+        return _text_result(
+            json.dumps({"status": "stale_revision", "reason": rev_msg}, ensure_ascii=False),
+            is_error=True,
+        )
+
+    if active_wid:
+        backend.ensure_window_ready(active_wid)
+    active_win_info = backend.get_window_by_id(active_wid) if active_wid else None
+    if active_win_info is not None:
+        allowed, reason = state.check_app_allowed(active_win_info.wm_class, active_win_info.title)
+        if not allowed:
+            return _text_result(reason, is_error=True)
+
+    # Capture pre-action visual signature for pixel verification
+    pre_geo = (
+        active_win_info.rect
+        if (active_win_info and active_win_info.rect)
+        else backend.get_monitor_geo(None)
+    )
+    pre_sig = region_visual_signature(*pre_geo) if verify_after == "pixel" else b""
 
     t0 = time.monotonic()
-    win, elems = backend.inspect_elements(
-        window_id=window_id,
-        max_elements=max_elements,
-        include_text=include_text,
-        include_patterns=include_patterns,
-        query=query,
-    )
-    ms = int((time.monotonic() - t0) * 1000)
-    return _text_result(
-        json.dumps(
-            {
-                "platform": backend.platform_name,
-                "window": win.to_dict() if win else None,
-                "count": len(elems),
-                "elapsed_ms": ms,
-                "elements": [e.to_dict() for e in elems],
-            },
-            ensure_ascii=False,
+    step_logs: list[dict[str, Any]] = []
+    any_error = False
+
+    for idx, step in enumerate(actions):
+        if state.cancel_event.is_set():
+            step_logs.append({"step": idx, "ok": False, "error": "aborted_by_emergency_stop"})
+            any_error = True
+            break
+
+        if not isinstance(step, dict):
+            step_logs.append({"step": idx, "ok": False, "error": "step must be an object"})
+            any_error = True
+            if stop_on_error:
+                break
+            continue
+
+        op = str(step.get("op", "")).lower().strip()
+        wm_cls = active_win_info.wm_class if active_win_info else ""
+        w_title = active_win_info.title if active_win_info else ""
+
+        # Resolve target element for safety check if click_element
+        resolved_elem = None
+        if op == "click_element" and step.get("ref"):
+            resolved_elem = state.resolve_ref(str(step["ref"]), revision_id)
+
+        # Deterministic Safety Gate (Section 2.5 -> MRTR input_required)
+        safe_ok, safe_reason = state.check_action_safety(
+            op,
+            step,
+            wm_class=wm_cls,
+            title=w_title,
+            target_elem=resolved_elem,
+            confirm_dangerous=confirm_dangerous,
         )
-    )
+        if not safe_ok:
+            return _text_result(
+                json.dumps(
+                    {
+                        "resultType": "input_required",
+                        "status": "confirmation_required",
+                        "step": idx,
+                        "op": op,
+                        "reason": safe_reason,
+                        "hint": "请向用户确认后，带 confirm_dangerous=true 重新调用 desktop_act",
+                    },
+                    ensure_ascii=False,
+                ),
+                is_error=False,
+            )
 
+        st0 = time.monotonic()
+        ok = False
+        detail: Any = None
 
-def _handle_desktop_click(args: dict[str, Any]) -> dict[str, Any]:
-    if "x" not in args or "y" not in args:
-        return _text_result("必须提供 x 和 y 坐标", is_error=True)
-    x = float(args["x"])
-    y = float(args["y"])
-    button = str(args.get("button", "left")).lower().strip()
-    normalized = bool(args.get("normalized", True))
-    coord_space = str(args.get("coord_space", "monitor")).lower().strip()
-    mon_raw = args.get("monitor")
-    monitor = int(mon_raw) if mon_raw is not None else None
-    window_id = str(args.get("window_id") or "").strip() or None
-    modifiers = args.get("modifiers") if isinstance(args.get("modifiers"), list) else None
+        try:
+            if op == "click_element":
+                ref = str(step.get("ref") or "").strip()
+                name = str(step.get("name") or "").strip()
+                role = str(step.get("role") or "").strip()
+                index = max(0, int(step.get("index", 0)))
+                act_kind = str(step.get("action") or "click").lower().strip()
+                val = str(step.get("value") or "")
 
-    if button not in ("left", "double", "right", "middle", "hover"):
-        return _text_result(f"不支持的按键类型: {button}", is_error=True)
+                elem = resolved_elem if ref else None
+                if elem is None and ref:
+                    detail = f"未找到引用控件 ref={ref}（请重新 desktop_observe）"
+                else:
+                    if elem is not None:
+                        rx, ry, rw, rh = elem.rect
+                        cx, cy = rx + rw // 2, ry + rh // 2
+                        if check_occ and active_wid:
+                            occ_ok, occ_reason = backend.check_occlusion(active_wid, cx, cy)
+                            if not occ_ok:
+                                detail = f"遮挡拦截: {occ_reason}"
+                            else:
+                                if act_kind == "set_value":
+                                    ok = backend.click(cx, cy, "left") and backend.send_key("ctrl+a") and backend.type_text(val, mode="auto")
+                                    detail = {"element": elem.name, "ref": elem.ref, "action": "set_value", "value": val}
+                                else:
+                                    btn_e = "double" if act_kind == "double" else ("right" if act_kind == "right" else ("hover" if act_kind == "hover" else "left"))
+                                    ok = backend.click(cx, cy, btn_e)
+                                    detail = {"element": elem.name, "role": elem.role, "ref": elem.ref, "action": act_kind, "px": [cx, cy]}
+                        else:
+                            if act_kind == "set_value":
+                                ok = backend.click(cx, cy, "left") and backend.send_key("ctrl+a") and backend.type_text(val, mode="auto")
+                                detail = {"element": elem.name, "ref": elem.ref, "action": "set_value", "value": val}
+                            else:
+                                btn_e = "double" if act_kind == "double" else ("right" if act_kind == "right" else ("hover" if act_kind == "hover" else "left"))
+                                ok = backend.click(cx, cy, btn_e)
+                                detail = {"element": elem.name, "role": elem.role, "ref": elem.ref, "action": act_kind, "px": [cx, cy]}
+                    elif name:
+                        hit = backend.interact_element(
+                            name=name, role=role, index=index, action=act_kind, value=val, window_id=active_wid
+                        )
+                        ok = hit is not None
+                        detail = hit or f"未找到可见控件「{name}」"
+                    else:
+                        detail = "click_element 必须提供 ref 或 name"
 
-    backend = get_backend()
-    if window_id:
-        backend.ensure_window_ready(window_id)
+            elif op == "click":
+                sx, sy = _map_point(
+                    float(step["x"]),
+                    float(step["y"]),
+                    normalized=bool(step.get("normalized", True)),
+                    coord_space=str(step.get("coord_space", coord_space)).lower().strip(),
+                    monitor=int(step["monitor"]) if step.get("monitor") is not None else None,
+                    window_id=active_wid,
+                )
+                btn = str(step.get("button", "left")).lower().strip()
+                mods = step.get("modifiers") if isinstance(step.get("modifiers"), list) else None
+                if check_occ and active_wid and btn != "hover":
+                    occ_ok, occ_reason = backend.check_occlusion(active_wid, sx, sy)
+                    if not occ_ok:
+                        detail = f"遮挡拦截: {occ_reason}"
+                    else:
+                        ok = backend.click(sx, sy, btn, modifiers=mods)
+                        detail = {"clicked": btn, "px": [sx, sy]}
+                else:
+                    ok = backend.click(sx, sy, btn, modifiers=mods)
+                    detail = {"clicked": btn, "px": [sx, sy]}
 
-    sx, sy = _map_point(x, y, normalized, monitor, coord_space=coord_space, window_id=window_id)
-    ok = backend.click(sx, sy, button, modifiers=modifiers)
-    if not ok:
-        return _text_result(f"点击执行失败: ({sx}, {sy})", is_error=True)
-    res = _text_result(
-        json.dumps({"clicked": button, "x_px": sx, "y_px": sy, "window_id": window_id}, ensure_ascii=False)
-    )
-    return _maybe_attach_screenshot(res, args, window_id=window_id)
+            elif op == "drag":
+                norm = bool(step.get("normalized", True))
+                cs = str(step.get("coord_space", coord_space)).lower().strip()
+                mon = int(step["monitor"]) if step.get("monitor") is not None else None
+                sx1, sy1 = _map_point(float(step["x1"]), float(step["y1"]), normalized=norm, coord_space=cs, monitor=mon, window_id=active_wid)
+                sx2, sy2 = _map_point(float(step["x2"]), float(step["y2"]), normalized=norm, coord_space=cs, monitor=mon, window_id=active_wid)
+                if check_occ and active_wid:
+                    occ_ok, occ_reason = backend.check_occlusion(active_wid, sx1, sy1)
+                    if not occ_ok:
+                        detail = f"拖拽起点被遮挡: {occ_reason}"
+                    else:
+                        ok = backend.drag(
+                            sx1, sy1, sx2, sy2,
+                            button=str(step.get("button", "left")).lower(),
+                            duration_ms=max(30, min(5000, int(step.get("duration_ms", 180)))),
+                            steps=max(2, min(200, int(step.get("steps", 16)))),
+                        )
+                        detail = {"dragged": [sx1, sy1, sx2, sy2]}
+                else:
+                    ok = backend.drag(
+                        sx1, sy1, sx2, sy2,
+                        button=str(step.get("button", "left")).lower(),
+                        duration_ms=max(30, min(5000, int(step.get("duration_ms", 180)))),
+                        steps=max(2, min(200, int(step.get("steps", 16)))),
+                    )
+                    detail = {"dragged": [sx1, sy1, sx2, sy2]}
 
+            elif op == "type":
+                txt = str(step.get("text", ""))
+                mode = str(step.get("mode", "auto")).lower().strip()
+                ok = backend.type_text(txt, mode=mode, preserve_clipboard=bool(step.get("preserve_clipboard", True)))
+                if ok and bool(step.get("press_enter", False)):
+                    time.sleep(0.025)
+                    backend.send_key("Return")
+                detail = {"typed_chars": len(txt), "enter": bool(step.get("press_enter", False))}
 
-def _handle_desktop_drag(args: dict[str, Any]) -> dict[str, Any]:
-    for k in ("x1", "y1", "x2", "y2"):
-        if k not in args:
-            return _text_result("必须提供 x1, y1, x2, y2 坐标", is_error=True)
+            elif op == "key":
+                norm_k = normalize_key_combo(step.get("combo", ""))
+                rep = max(1, min(20, int(step.get("repeat", 1))))
+                if norm_k:
+                    ok = True
+                    for r_i in range(rep):
+                        if not backend.send_key(norm_k):
+                            ok = False
+                            break
+                        if r_i + 1 < rep:
+                            time.sleep(0.03)
+                    detail = {"key": norm_k, "repeat": rep}
+                else:
+                    detail = f"无效按键: {step.get('combo')}"
 
-    button = str(args.get("button", "left")).lower().strip()
-    if button not in ("left", "right"):
-        return _text_result(f"drag 仅支持 left 或 right 按键: {button}", is_error=True)
+            elif op == "scroll":
+                direction = str(step.get("direction", "down")).lower().strip()
+                steps_n = max(1, min(20, int(step.get("steps", 6))))
+                sx_s: int | None = None
+                sy_s: int | None = None
+                if step.get("x") is not None and step.get("y") is not None:
+                    sx_s, sy_s = _map_point(
+                        float(step["x"]),
+                        float(step["y"]),
+                        normalized=bool(step.get("normalized", True)),
+                        coord_space=str(step.get("coord_space", coord_space)).lower().strip(),
+                        monitor=int(step["monitor"]) if step.get("monitor") is not None else None,
+                        window_id=active_wid,
+                    )
+                ok = backend.scroll(direction, steps=steps_n, x=sx_s, y=sy_s)
+                detail = {"scroll": direction, "steps": steps_n}
 
-    duration_ms = max(30, min(5000, int(args.get("duration_ms", 180))))
-    steps = max(2, min(200, int(args.get("steps", 16))))
-    normalized = bool(args.get("normalized", True))
-    coord_space = str(args.get("coord_space", "monitor")).lower().strip()
-    mon_raw = args.get("monitor")
-    monitor = int(mon_raw) if mon_raw is not None else None
-    window_id = str(args.get("window_id") or "").strip() or None
+            elif op == "wait":
+                ok, detail, new_wid = _exec_wait(step, active_wid)
+                if new_wid and new_wid != active_wid:
+                    active_wid = new_wid
+                    active_win_info = backend.get_window_by_id(active_wid)
 
-    backend = get_backend()
-    if window_id:
-        backend.ensure_window_ready(window_id)
+            elif op == "clipboard":
+                cact = str(step.get("action", "get")).lower().strip()
+                if cact == "get":
+                    ok = True
+                    detail = {"text": backend.get_clipboard()}
+                elif cact == "set":
+                    ok = backend.set_clipboard(str(step.get("text", "")))
+                    detail = {"copied_chars": len(str(step.get("text", "")))}
+                else:
+                    detail = f"不支持的 clipboard action: {cact}"
 
-    sx1, sy1 = _map_point(float(args["x1"]), float(args["y1"]), normalized, monitor, coord_space=coord_space, window_id=window_id)
-    sx2, sy2 = _map_point(float(args["x2"]), float(args["y2"]), normalized, monitor, coord_space=coord_space, window_id=window_id)
+            elif op == "command":
+                fast = fast_actions.try_fast_action(str(step.get("command", "")))
+                if fast is not None:
+                    ok = True
+                    detail = {"kind": fast.kind, "feedback": fast.feedback}
+                else:
+                    detail = "未命中本地宏指令"
+            else:
+                detail = f"不支持的 op: {op}"
+        except Exception as exc:
+            ok = False
+            detail = str(exc)
 
-    ok = backend.drag(sx1, sy1, sx2, sy2, button=button, duration_ms=duration_ms, steps=steps)
-    if not ok:
-        return _text_result(f"拖拽执行失败: ({sx1},{sy1}) -> ({sx2},{sy2})", is_error=True)
-    res = _text_result(
-        json.dumps(
-            {
-                "dragged": button,
-                "from_px": {"x": sx1, "y": sy1},
-                "to_px": {"x": sx2, "y": sy2},
-                "duration_ms": duration_ms,
-                "window_id": window_id,
-            },
-            ensure_ascii=False,
+        step_logs.append({"step": idx, "op": op, "ok": ok, "ms": int((time.monotonic() - st0) * 1000), "detail": detail})
+        if not ok:
+            any_error = True
+            if stop_on_error:
+                break
+
+    act_ms = int((time.monotonic() - t0) * 1000)
+
+    # 2. Automatic Post-Action Verification (Section 2.2)
+    if settle_ms > 0 and verify_after != "none":
+        time.sleep(settle_ms / 1000.0)
+
+    content: list[dict[str, Any]] = []
+    meta_out: dict[str, Any] = {
+        "ok": not any_error,
+        "completed": len(step_logs),
+        "total": len(actions),
+        "act_ms": act_ms,
+        "steps": step_logs,
+    }
+
+    if verify_after in ("a11y_diff", "hybrid"):
+        vt0 = time.monotonic()
+        shot_wid = active_wid if (active_wid and backend.get_window_by_id(active_wid) is not None) else None
+        win_after, elems_after = backend.inspect_elements(window_id=shot_wid, max_elements=90, include_text=False)
+        geo_after = win_after.rect if (win_after and win_after.rect) else backend.get_monitor_geo(None)
+        new_snap = state.record_observation(win_after, geo_after, elems_after)
+        diff_txt, _ = state.format_a11y_output(
+            new_snap,
+            last_revision=revision_id or (snap_ref.revision_id if snap_ref else None),
+            elapsed_ms=int((time.monotonic() - vt0) * 1000),
         )
-    )
-    return _maybe_attach_screenshot(res, args, window_id=window_id)
-
-
-def _handle_desktop_click_element(args: dict[str, Any]) -> dict[str, Any]:
-    name = str(args.get("name") or "").strip()
-    ref = str(args.get("ref") or "").strip()
-    role = str(args.get("role") or "").strip()
-    index = max(0, int(args.get("index", 0)))
-    action = str(args.get("action") or "click").lower().strip()
-    value = str(args.get("value") or "")
-    window_id = str(args.get("window_id") or "").strip() or None
-
-    if not name and not ref:
-        return _text_result("必须提供 name 或 ref（可通过 desktop_inspect 或 annotate 截图获取）", is_error=True)
-    if action not in ("click", "double", "right", "hover", "focus", "set_value"):
-        return _text_result(f"不支持的 action: {action}", is_error=True)
-
-    hit = get_backend().interact_element(
-        name=name,
-        ref=ref,
-        role=role,
-        index=index,
-        action=action,
-        value=value,
-        window_id=window_id,
-    )
-    if hit:
-        res = _text_result(json.dumps(hit, ensure_ascii=False))
-        return _maybe_attach_screenshot(res, args, window_id=window_id)
-    target_desc = f"ref={ref}" if ref else f"「{name}」"
-    return _text_result(f"未找到可见控件 {target_desc}（建议先调用 desktop_inspect 或 desktop_screenshot(annotate=true)）", is_error=True)
-
-
-def _handle_desktop_type(args: dict[str, Any]) -> dict[str, Any]:
-    text = str(args.get("text", ""))
-    if not text:
-        return _text_result("text 不能为空", is_error=True)
-    mode = str(args.get("mode", "auto")).lower().strip()
-    if mode not in ("auto", "keystroke", "clipboard"):
-        return _text_result(f"不支持的 mode: {mode}", is_error=True)
-    press_enter = bool(args.get("press_enter", False))
-    preserve_clipboard = bool(args.get("preserve_clipboard", True))
-    window_id = str(args.get("window_id") or "").strip() or None
-
-    backend = get_backend()
-    if window_id:
-        backend.ensure_window_ready(window_id)
-
-    ok = backend.type_text(text, mode=mode, preserve_clipboard=preserve_clipboard)
-    if not ok:
-        return _text_result("文本输入失败", is_error=True)
-    if press_enter:
-        time.sleep(0.025)
-        backend.send_key("Return")
-    res = _text_result(
-        json.dumps({"typed": text, "mode": mode, "press_enter": press_enter, "window_id": window_id}, ensure_ascii=False)
-    )
-    return _maybe_attach_screenshot(res, args, window_id=window_id)
-
-
-def _handle_desktop_key(args: dict[str, Any]) -> dict[str, Any]:
-    combo = str(args.get("combo", "")).strip()
-    if not combo:
-        return _text_result("combo 不能为空", is_error=True)
-    norm = normalize_key_combo(combo)
-    if not norm:
-        return _text_result(f"无效按键组合: {combo}", is_error=True)
-    repeat = max(1, min(20, int(args.get("repeat", 1))))
-    window_id = str(args.get("window_id") or "").strip() or None
-
-    backend = get_backend()
-    if window_id:
-        backend.ensure_window_ready(window_id)
+        meta_out["new_revision_id"] = new_snap.revision_id
+        if verify_after == "hybrid":
+            jpg, _, _ = backend.capture_monitor_jpeg(window_id=win_after.id if win_after else shot_wid, max_width=1024, quality=72)
+            content.append({"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"})
+        content.append({"type": "text", "text": json.dumps(meta_out, ensure_ascii=False) + "\n" + diff_txt})
+    elif verify_after == "pixel":
+        post_sig = region_visual_signature(*pre_geo)
+        pdiff = round(signature_diff_ratio(pre_sig, post_sig), 4)
+        meta_out["pixel_diff"] = pdiff
+        meta_out["screen_changed"] = pdiff >= 0.005
+        content.append({"type": "text", "text": json.dumps(meta_out, ensure_ascii=False)})
     else:
-        backend.ensure_target_window_focused()
+        content.append({"type": "text", "text": json.dumps(meta_out, ensure_ascii=False)})
 
-    for i in range(repeat):
-        if not backend.send_key(norm):
-            return _text_result(f"按键发送失败: {norm}", is_error=True)
-        if i + 1 < repeat:
-            time.sleep(0.03)
-    res = _text_result(json.dumps({"key": norm, "repeat": repeat, "window_id": window_id}, ensure_ascii=False))
-    return _maybe_attach_screenshot(res, args, window_id=window_id)
+    return {"content": content, "isError": any_error}
 
 
-def _handle_desktop_scroll(args: dict[str, Any]) -> dict[str, Any]:
-    direction = str(args.get("direction", "down")).lower().strip()
-    if direction not in ("down", "up", "left", "right"):
-        return _text_result(f"direction 必须为 down/up/left/right: {direction}", is_error=True)
-    steps = max(1, min(20, int(args.get("steps", 6))))
-    coord_space = str(args.get("coord_space", "monitor")).lower().strip()
-    mon_raw = args.get("monitor")
-    monitor = int(mon_raw) if mon_raw is not None else None
-    window_id = str(args.get("window_id") or "").strip() or None
+# ---- 3. desktop_overlay ----
 
+
+def _handle_desktop_overlay(args: dict[str, Any]) -> dict[str, Any]:
     backend = get_backend()
-    if window_id:
-        backend.ensure_window_ready(window_id)
+    state = get_state()
 
-    sx: int | None = None
-    sy: int | None = None
-    if args.get("x") is not None and args.get("y") is not None:
-        sx, sy = _map_point(float(args["x"]), float(args["y"]), True, monitor, coord_space=coord_space, window_id=window_id)
+    if bool(args.get("clear", False)):
+        return _text_result(json.dumps(backend.clear_overlay(), ensure_ascii=False))
 
-    ok = backend.scroll(direction, steps=steps, x=sx, y=sy)
-    if not ok:
-        return _text_result("滚动执行失败", is_error=True)
-    res = _text_result(json.dumps({"direction": direction, "steps": steps, "window_id": window_id}, ensure_ascii=False))
-    return _maybe_attach_screenshot(res, args, window_id=window_id)
+    raw_shapes = args.get("shapes")
+    if not isinstance(raw_shapes, list) or not raw_shapes:
+        return _text_result("请提供 shapes 列表，或传 clear=true 清除覆层", is_error=True)
+
+    target_app = str(args.get("target_app") or "").strip()
+    wid = _resolve_target_window(target_app) if target_app else None
+    coord_space = str(args.get("coord_space", "window")).lower().strip()
+    normalized = bool(args.get("normalized", True))
+    ttl_ms = max(100, min(60000, int(args.get("ttl_ms", 4000))))
+
+    resolved_shapes: list[dict[str, Any]] = []
+    for s in raw_shapes:
+        if not isinstance(s, dict):
+            continue
+        stype = str(s.get("type", "circle")).lower().strip()
+        item: dict[str, Any] = {
+            "type": stype,
+            "color": str(s.get("color", "red")),
+            "thickness": int(s.get("thickness", 4)),
+        }
+        # Support direct element highlight by `ref` (e.g. ref="e4")
+        if s.get("ref"):
+            elem = state.resolve_ref(str(s["ref"]))
+            if elem is not None:
+                rx, ry, rw, rh = elem.rect
+                if stype == "rect":
+                    item.update({"x": rx - 3, "y": ry - 3, "width": rw + 6, "height": rh + 6})
+                elif stype == "toast":
+                    item.update({"x": rx, "y": max(8, ry - 42), "text": str(s.get("text") or elem.name)})
+                else:
+                    item.update({"x": rx + rw // 2, "y": ry + rh // 2, "radius": max(24, min(rw, rh) // 2 + 8)})
+                resolved_shapes.append(item)
+                continue
+
+        if "x" in s and "y" in s:
+            px, py = _map_point(
+                float(s["x"]), float(s["y"]),
+                normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid,
+            )
+            item["x"] = px
+            item["y"] = py
+        else:
+            continue
+
+        if stype == "circle":
+            item["radius"] = int(s.get("radius", 34))
+        elif stype == "rect":
+            if normalized and "width" in s and "height" in s:
+                _, _, gw, gh = _get_active_geo(coord_space, None, wid)
+                item["width"] = int(round((float(s["width"]) / 1000.0) * gw))
+                item["height"] = int(round((float(s["height"]) / 1000.0) * gh))
+            else:
+                item["width"] = int(s.get("width", 120))
+                item["height"] = int(s.get("height", 44))
+        elif stype == "arrow" and "x2" in s and "y2" in s:
+            px2, py2 = _map_point(
+                float(s["x2"]), float(s["y2"]),
+                normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid,
+            )
+            item["x2"] = px2
+            item["y2"] = py2
+        elif stype == "toast":
+            item["text"] = str(s.get("text", ""))
+
+        resolved_shapes.append(item)
+
+    res = backend.show_overlay(resolved_shapes, ttl_ms=ttl_ms)
+    return _text_result(json.dumps(res, ensure_ascii=False), is_error=not res.get("ok", False))
 
 
-def _handle_desktop_windows(args: dict[str, Any]) -> dict[str, Any]:
+# ---- 4. desktop_app_control ----
+
+
+def _handle_desktop_app_control(args: dict[str, Any]) -> dict[str, Any]:
     backend = get_backend()
+    state = get_state()
     action = str(args.get("action", "")).lower().strip()
     target = str(args.get("target", "")).strip()
 
     if action == "list":
-        windows = [w.to_dict() for w in backend.list_windows()]
-        monitors = [m.to_dict() for m in backend.list_monitors()]
         return _text_result(
-            json.dumps({"platform": backend.platform_name, "windows": windows, "monitors": monitors}, ensure_ascii=False)
+            json.dumps(
+                {
+                    "platform": backend.platform_name,
+                    "windows": [w.to_dict() for w in backend.list_windows()],
+                    "monitors": [m.to_dict() for m in backend.list_monitors()],
+                },
+                ensure_ascii=False,
+            )
         )
 
-    if action == "focus":
-        if not target:
-            return _text_result("focus 操作必须提供 target（窗口ID或名称关键词）", is_error=True)
-        if target.lower().startswith("0x") or target.isdigit():
-            if backend.focus_window_by_id(target):
-                return _text_result(json.dumps({"focused_id": target}, ensure_ascii=False))
-            return _text_result(f"未找到或无法激活窗口: {target}", is_error=True)
-        hit = backend.activate_window_matching((target,))
-        if hit:
-            return _text_result(json.dumps({"focused_title": hit}, ensure_ascii=False))
-        return _text_result(f"未找到匹配窗口: {target}", is_error=True)
+    if action == "policy":
+        if isinstance(args.get("allow_apps"), list):
+            state.allowed_apps = {str(x).strip().lower() for x in args["allow_apps"] if str(x).strip()}
+        if isinstance(args.get("block_apps"), list):
+            state.blocked_apps = {str(x).strip().lower() for x in args["block_apps"] if str(x).strip()}
+        if isinstance(args.get("click_only_apps"), list):
+            state.click_only_apps = {str(x).strip().lower() for x in args["click_only_apps"] if str(x).strip()}
+        return _text_result(
+            json.dumps(
+                {
+                    "allow_apps": sorted(state.allowed_apps),
+                    "block_apps": sorted(state.blocked_apps),
+                    "click_only_apps": sorted(state.click_only_apps),
+                },
+                ensure_ascii=False,
+            )
+        )
 
     if action == "launch":
         if not target:
-            return _text_result("launch 操作必须提供 target（应用名、命令或 URI）", is_error=True)
+            return _text_result("launch 必须提供 target（应用名、命令或 URI）", is_error=True)
         if backend.launch_app(target):
             return _text_result(json.dumps({"launched": target}, ensure_ascii=False))
         return _text_result(f"启动应用失败: {target}", is_error=True)
@@ -793,8 +933,16 @@ def _handle_desktop_windows(args: dict[str, Any]) -> dict[str, Any]:
             return _text_result(json.dumps({"opened_url": target}, ensure_ascii=False))
         return _text_result(f"打开网址失败: {target}", is_error=True)
 
+    if action == "focus":
+        wid = _resolve_target_window(target)
+        if not wid:
+            return _text_result(f"未找到匹配窗口: {target}", is_error=True)
+        if backend.focus_window_by_id(wid):
+            return _text_result(json.dumps({"focused": wid}, ensure_ascii=False))
+        return _text_result(f"无法激活窗口: {wid}", is_error=True)
+
     if action in ("minimize", "maximize", "restore", "close"):
-        wid = _resolve_window_id_arg(target)
+        wid = _resolve_target_window(target)
         if not wid:
             return _text_result(f"未找到匹配窗口: {target}", is_error=True)
         fn = {
@@ -808,7 +956,7 @@ def _handle_desktop_windows(args: dict[str, Any]) -> dict[str, Any]:
         return _text_result(f"{action} 操作失败: {wid}", is_error=True)
 
     if action == "move_resize":
-        wid = _resolve_window_id_arg(target)
+        wid = _resolve_target_window(target)
         if not wid:
             return _text_result(f"未找到匹配窗口: {target}", is_error=True)
         for k in ("x", "y", "width", "height"):
@@ -818,15 +966,7 @@ def _handle_desktop_windows(args: dict[str, Any]) -> dict[str, Any]:
         if ok:
             return _text_result(
                 json.dumps(
-                    {
-                        "moved_resized": wid,
-                        "rect": {
-                            "x": int(args["x"]),
-                            "y": int(args["y"]),
-                            "width": int(args["width"]),
-                            "height": int(args["height"]),
-                        },
-                    },
+                    {"moved_resized": wid, "rect": {k: int(args[k]) for k in ("x", "y", "width", "height")}},
                     ensure_ascii=False,
                 )
             )
@@ -835,292 +975,36 @@ def _handle_desktop_windows(args: dict[str, Any]) -> dict[str, Any]:
     return _text_result(f"不支持的 action: {action}", is_error=True)
 
 
-def _handle_desktop_clipboard(args: dict[str, Any]) -> dict[str, Any]:
+# ---- 5. desktop_emergency_stop ----
+
+
+def _handle_desktop_emergency_stop(args: dict[str, Any]) -> dict[str, Any]:
     backend = get_backend()
-    action = str(args.get("action", "")).lower().strip()
-    if action == "get":
-        return _text_result(json.dumps({"text": backend.get_clipboard()}, ensure_ascii=False))
-    if action == "set":
-        text = str(args.get("text", ""))
-        ok = backend.set_clipboard(text)
-        if not ok:
-            return _text_result("写入剪贴板失败", is_error=True)
-        return _text_result(json.dumps({"copied_chars": len(text)}, ensure_ascii=False))
-    return _text_result(f"不支持的 clipboard action: {action}", is_error=True)
-
-
-def _handle_desktop_wait(args: dict[str, Any]) -> dict[str, Any]:
-    backend = get_backend()
-    wait_for = str(args.get("wait_for", "delay")).lower().strip()
-    target = str(args.get("target") or "").strip()
-    timeout_ms = max(50, min(30000, int(args.get("timeout_ms", 3000))))
-    window_id = str(args.get("window_id") or "").strip() or None
-    mon_raw = args.get("monitor")
-    monitor = int(mon_raw) if mon_raw is not None else None
-
-    t0 = time.monotonic()
-    deadline = t0 + (timeout_ms / 1000.0)
-
-    if wait_for == "delay":
-        time.sleep(timeout_ms / 1000.0)
-        return _text_result(json.dumps({"waited_ms": int((time.monotonic() - t0) * 1000)}, ensure_ascii=False))
-
-    if wait_for == "window":
-        if not target:
-            return _text_result("wait_for='window' 必须提供 target 关键词", is_error=True)
-        tl = target.lower()
-        while time.monotonic() < deadline:
-            for w in backend.list_windows():
-                if tl in w.wm_class or tl in w.title.lower():
-                    return _text_result(
-                        json.dumps(
-                            {"found": True, "elapsed_ms": int((time.monotonic() - t0) * 1000), "window": w.to_dict()},
-                            ensure_ascii=False,
-                        )
-                    )
-            time.sleep(0.08)
-        return _text_result(f"等待窗口超时 ({timeout_ms}ms): {target}", is_error=True)
-
-    if wait_for == "element":
-        if not target:
-            return _text_result("wait_for='element' 必须提供 target 控件名", is_error=True)
-        while time.monotonic() < deadline:
-            _, elems = backend.inspect_elements(
-                window_id=window_id, max_elements=20, include_text=True, include_patterns=False, query=target
-            )
-            if elems:
-                return _text_result(
-                    json.dumps(
-                        {"found": True, "elapsed_ms": int((time.monotonic() - t0) * 1000), "element": elems[0].to_dict()},
-                        ensure_ascii=False,
-                    )
-                )
-            time.sleep(0.12)
-        return _text_result(f"等待控件超时 ({timeout_ms}ms): {target}", is_error=True)
-
-    if wait_for in ("screen_change", "screen_stable"):
-        threshold = max(0.003, min(0.5, float(args.get("threshold", 0.015))))
-        if window_id:
-            w = backend.get_window_by_id(window_id)
-            geo = w.rect if (w and w.rect) else backend.get_monitor_geo(monitor)
-        else:
-            geo = backend.get_monitor_geo(monitor)
-
-        base_sig = region_visual_signature(*geo)
-        if wait_for == "screen_change":
-            while time.monotonic() < deadline:
-                time.sleep(0.06)
-                cur_sig = region_visual_signature(*geo)
-                diff = signature_diff_ratio(base_sig, cur_sig)
-                if diff >= threshold:
-                    return _text_result(
-                        json.dumps(
-                            {"changed": True, "diff": round(diff, 4), "elapsed_ms": int((time.monotonic() - t0) * 1000)},
-                            ensure_ascii=False,
-                        )
-                    )
-            return _text_result(
-                json.dumps({"changed": False, "elapsed_ms": int((time.monotonic() - t0) * 1000)}, ensure_ascii=False)
-            )
-
-        # wait_for == "screen_stable"
-        stable_s = max(0.1, min(5.0, int(args.get("stable_ms", 350)) / 1000.0))
-        prev_sig = base_sig
-        stable_since = time.monotonic()
-        while time.monotonic() < deadline:
-            time.sleep(0.07)
-            cur_sig = region_visual_signature(*geo)
-            diff = signature_diff_ratio(prev_sig, cur_sig)
-            if diff >= threshold:
-                prev_sig = cur_sig
-                stable_since = time.monotonic()
-            elif (time.monotonic() - stable_since) >= stable_s:
-                return _text_result(
-                    json.dumps(
-                        {"stable": True, "elapsed_ms": int((time.monotonic() - t0) * 1000)},
-                        ensure_ascii=False,
-                    )
-                )
-        return _text_result(
-            json.dumps({"stable": False, "elapsed_ms": int((time.monotonic() - t0) * 1000)}, ensure_ascii=False)
-        )
-
-    return _text_result(f"不支持的 wait_for: {wait_for}", is_error=True)
-
-
-def _handle_desktop_command(args: dict[str, Any]) -> dict[str, Any]:
-    cmd = str(args.get("command", "")).strip()
-    if not cmd:
-        return _text_result("command 不能为空", is_error=True)
-
-    t0 = time.monotonic()
-    fast = fast_actions.try_fast_action(cmd)
-    ms = int((time.monotonic() - t0) * 1000)
-    if fast is not None:
-        return _text_result(
-            json.dumps(
-                {
-                    "matched": True,
-                    "tier": "fast_local",
-                    "platform": get_backend().platform_name,
-                    "kind": fast.kind,
-                    "feedback": fast.feedback,
-                    "elapsed_ms": ms,
-                },
-                ensure_ascii=False,
-            )
-        )
-
+    state = get_state()
+    reason = str(args.get("reason") or "user_requested")
+    new_rev = state.trigger_emergency_stop()
+    backend.release_all_modifiers()
+    backend.clear_overlay()
     return _text_result(
         json.dumps(
             {
-                "matched": False,
-                "tier": "none",
-                "platform": get_backend().platform_name,
-                "elapsed_ms": ms,
-                "hint": (
-                    "未命中本地极速宏指令。MCP 模式零 API Key，"
-                    "请直接使用 desktop_batch + desktop_screenshot(annotate=true) 由当前 Agent 自身模型高速执行。"
-                ),
+                "stopped": True,
+                "reason": reason,
+                "invalidated_before_revision": new_rev,
+                "modifiers_released": True,
+                "overlay_cleared": True,
             },
             ensure_ascii=False,
         )
     )
 
 
-_BATCH_OP_MAP = {
-    "click": _handle_desktop_click,
-    "drag": _handle_desktop_drag,
-    "type": _handle_desktop_type,
-    "key": _handle_desktop_key,
-    "scroll": _handle_desktop_scroll,
-    "click_element": _handle_desktop_click_element,
-    "window": _handle_desktop_windows,
-    "wait": _handle_desktop_wait,
-    "clipboard": _handle_desktop_clipboard,
-    "command": _handle_desktop_command,
-}
-
-
-def _handle_desktop_batch(args: dict[str, Any]) -> dict[str, Any]:
-    actions = args.get("actions")
-    if not isinstance(actions, list) or not actions:
-        return _text_result("actions 必须为非空数组", is_error=True)
-
-    active_wid = str(args.get("window_id") or "").strip() or None
-    default_space = str(args.get("coord_space", "monitor")).lower().strip()
-    stop_on_error = bool(args.get("stop_on_error", True))
-    screenshot_after = bool(args.get("screenshot_after", True))
-    annotate = bool(args.get("annotate", False))
-    settle_ms = max(0, min(3000, int(args.get("settle_ms", 100))))
-    max_width = max(320, min(2560, int(args.get("max_width", 1024))))
-    quality = max(20, min(95, int(args.get("quality", 72))))
-
-    t0 = time.monotonic()
-    step_results: list[dict[str, Any]] = []
-    any_error = False
-
-    for idx, raw_step in enumerate(actions):
-        if not isinstance(raw_step, dict):
-            step_results.append({"step": idx, "ok": False, "error": "step must be an object"})
-            any_error = True
-            if stop_on_error:
-                break
-            continue
-
-        op = str(raw_step.get("op", "")).lower().strip()
-        handler = _BATCH_OP_MAP.get(op)
-        if handler is None:
-            step_results.append({"step": idx, "op": op, "ok": False, "error": f"不支持的 op: {op}"})
-            any_error = True
-            if stop_on_error:
-                break
-            continue
-
-        step_args = dict(raw_step)
-        step_args.pop("op", None)
-        step_args["screenshot_after"] = False  # Batch captures one single screenshot at the end!
-        if active_wid and "window_id" not in step_args and op in ("click", "drag", "type", "key", "scroll", "click_element", "wait"):
-            step_args["window_id"] = active_wid
-        if "coord_space" not in step_args and op in ("click", "drag", "scroll"):
-            step_args["coord_space"] = default_space
-        if op == "window" and active_wid and "target" not in step_args and step_args.get("action") in (
-            "focus", "minimize", "maximize", "restore", "close", "move_resize"
-        ):
-            step_args["target"] = active_wid
-
-        st0 = time.monotonic()
-        try:
-            res = handler(step_args)
-            is_err = bool(res.get("isError", False))
-            txt = res["content"][0]["text"] if res.get("content") else ""
-            try:
-                parsed = json.loads(txt)
-            except Exception:
-                parsed = txt
-        except Exception as exc:
-            is_err = True
-            parsed = str(exc)
-
-        sms = int((time.monotonic() - st0) * 1000)
-        step_results.append({"step": idx, "op": op, "ok": not is_err, "ms": sms, "result": parsed})
-
-        # Auto-bind newly discovered window_id from wait(wait_for='window') so subsequent steps lock onto it!
-        if not is_err and op == "wait" and isinstance(parsed, dict) and isinstance(parsed.get("window"), dict):
-            found_id = parsed["window"].get("id")
-            if found_id:
-                active_wid = str(found_id)
-
-        if is_err:
-            any_error = True
-            if stop_on_error:
-                break
-
-    total_ms = int((time.monotonic() - t0) * 1000)
-    summary: dict[str, Any] = {
-        "completed_steps": len(step_results),
-        "total_steps": len(actions),
-        "window_id": active_wid,
-        "elapsed_ms": total_ms,
-        "steps": step_results,
-    }
-
-    content: list[dict[str, Any]] = []
-    if screenshot_after:
-        if settle_ms > 0:
-            time.sleep(settle_ms / 1000.0)
-        try:
-            # Verify active_wid still exists before cropping to it (e.g. if last step closed the window!)
-            shot_wid = active_wid if (active_wid and get_backend().get_window_by_id(active_wid) is not None) else None
-            img_block, meta = _capture_payload(
-                window_id=shot_wid,
-                max_width=max_width,
-                quality=quality,
-                annotate=annotate,
-            )
-            content.append(img_block)
-            summary["screen"] = meta
-        except Exception as exc:
-            summary["screenshot_error"] = str(exc)
-
-    content.append({"type": "text", "text": json.dumps(summary, ensure_ascii=False)})
-    return {"content": content, "isError": any_error}
-
-
 TOOL_HANDLERS = {
-    "desktop_batch": _handle_desktop_batch,
-    "desktop_screenshot": _handle_desktop_screenshot,
-    "desktop_inspect": _handle_desktop_inspect,
-    "desktop_click": _handle_desktop_click,
-    "desktop_drag": _handle_desktop_drag,
-    "desktop_click_element": _handle_desktop_click_element,
-    "desktop_type": _handle_desktop_type,
-    "desktop_key": _handle_desktop_key,
-    "desktop_scroll": _handle_desktop_scroll,
-    "desktop_windows": _handle_desktop_windows,
-    "desktop_clipboard": _handle_desktop_clipboard,
-    "desktop_wait": _handle_desktop_wait,
-    "desktop_command": _handle_desktop_command,
+    "desktop_observe": _handle_desktop_observe,
+    "desktop_act": _handle_desktop_act,
+    "desktop_overlay": _handle_desktop_overlay,
+    "desktop_app_control": _handle_desktop_app_control,
+    "desktop_emergency_stop": _handle_desktop_emergency_stop,
 }
 
 
@@ -1149,9 +1033,9 @@ def _dispatch_request(msg: dict[str, Any]) -> None:
         _send_error(req_id, -32602, "Invalid params: must be an object")
         return
 
-    if method == "initialize":
+    if method in ("initialize", "server/discover"):
         req_ver = str(params.get("protocolVersion", ""))
-        ver = req_ver if req_ver in SUPPORTED_VERSIONS else "2024-11-05"
+        ver = req_ver if req_ver in SUPPORTED_VERSIONS else "2025-11-25"
         _send_result(
             req_id,
             {

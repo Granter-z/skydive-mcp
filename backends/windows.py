@@ -23,6 +23,8 @@ from typing import Any
 
 from . import capture_region_jpeg_mss
 from .base import DesktopBackend, MonitorInfo, UIElementInfo, WindowInfo, is_skydive_window
+from .win_overlay import get_windows_overlay
+from .win_uia import check_point_occlusion, fast_inspect_hwnd
 
 # ---- Win32 constants ----
 
@@ -1068,11 +1070,6 @@ class WindowsBackend(DesktopBackend):
         include_patterns: bool = False,
         query: str = "",
     ) -> tuple[WindowInfo | None, list[UIElementInfo]]:
-        try:
-            import uiautomation as auto
-        except ImportError:
-            return (None, [])
-
         target_win: WindowInfo | None = None
         if window_id:
             self.ensure_window_ready(window_id)
@@ -1085,12 +1082,57 @@ class WindowsBackend(DesktopBackend):
                 target_win = self._build_window_info(fg, fg, allow_minimized=False)
 
         if target_win is not None and target_win.rect is not None:
-            tx, ty, tw, th = target_win.rect
-            mon = self.get_monitor_at_point(tx + tw // 2, ty + th // 2)
-            gx, gy, gw, gh = (mon.x, mon.y, mon.width, mon.height) if mon else self.get_monitor_geo(None)
+            ref_geo = target_win.rect
         else:
-            gx, gy, gw, gh = self.get_monitor_geo(None)
+            ref_geo = self.get_monitor_geo(None)
 
+        # Primary ultra-fast single-IPC C++ FindAllBuildCache (~25-45ms!)
+        results: list[UIElementInfo] = []
+        if hwnd and not include_patterns:
+            results = fast_inspect_hwnd(
+                hwnd,
+                ref_geo,
+                max_elements=max_elements,
+                include_text=include_text,
+                query=query,
+            )
+
+        # Fallback to full uiautomation walker only when deep patterns explicitly requested or single-IPC returned empty
+        if not results:
+            results = self._inspect_elements_uiautomation_fallback(
+                hwnd,
+                ref_geo,
+                max_elements=max_elements,
+                include_text=include_text,
+                include_patterns=include_patterns,
+                query=query,
+            )
+
+        q_low = query.strip().lower()
+        if not q_low:
+            self._last_inspect_refs = {e.ref: e for e in results}
+            self._last_inspect_window_id = target_win.id if target_win else None
+        else:
+            for e in results:
+                self._last_inspect_refs[e.ref] = e
+        return (target_win, results)
+
+    def _inspect_elements_uiautomation_fallback(
+        self,
+        hwnd: int | None,
+        ref_geo: tuple[int, int, int, int],
+        *,
+        max_elements: int = 120,
+        include_text: bool = False,
+        include_patterns: bool = False,
+        query: str = "",
+    ) -> list[UIElementInfo]:
+        try:
+            import uiautomation as auto
+        except ImportError:
+            return []
+
+        gx, gy, gw, gh = ref_geo
         q_low = query.strip().lower()
         results: list[UIElementInfo] = []
         seen_keys: set[tuple[str, int, int]] = set()
@@ -1101,11 +1143,11 @@ class WindowsBackend(DesktopBackend):
                 if root is None:
                     root = auto.GetForegroundControl()
                 if root is None:
-                    return (target_win, [])
+                    return []
 
                 queue = [root]
                 visited = 0
-                node_limit = 1600
+                node_limit = 1400
                 child_limit = 100
 
                 while queue and visited < node_limit and len(results) < max_elements:
@@ -1176,21 +1218,38 @@ class WindowsBackend(DesktopBackend):
                                 patterns=patterns,
                             )
                         )
-                        # Fast early exit when searching for a specific exact control name
                         if q_low and cname.lower() == q_low and is_interactive_role:
                             break
                     except Exception:
                         continue
         except Exception:
             pass
+        return results
 
-        if not q_low:
-            self._last_inspect_refs = {e.ref: e for e in results}
-            self._last_inspect_window_id = target_win.id if target_win else None
-        else:
-            for e in results:
-                self._last_inspect_refs[e.ref] = e
-        return (target_win, results)
+    def check_occlusion(self, window_id: str | None, x: int, y: int) -> tuple[bool, str]:
+        if not window_id:
+            return (True, "")
+        hwnd = self._parse_hwnd(window_id)
+        if not hwnd:
+            return (True, "")
+        occ = check_point_occlusion(hwnd, int(x), int(y))
+        return (occ.reachable, occ.reason)
+
+    def show_overlay(self, shapes: list[dict[str, Any]], ttl_ms: int = 4000) -> dict[str, Any]:
+        return get_windows_overlay().show(shapes, ttl_ms=ttl_ms)
+
+    def clear_overlay(self) -> dict[str, Any]:
+        return get_windows_overlay().clear()
+
+    def release_all_modifiers(self) -> None:
+        self._send_inputs([
+            self._key_input(0x11, up=True),  # Ctrl
+            self._key_input(0x12, up=True),  # Alt
+            self._key_input(0x10, up=True),  # Shift
+            self._key_input(0x5B, up=True),  # LWin
+            self._mouse_input(MOUSEEVENTF_LEFTUP),
+            self._mouse_input(MOUSEEVENTF_RIGHTUP),
+        ])
 
     def click_element_by_name(self, name: str) -> str | None:
         target = name.strip()

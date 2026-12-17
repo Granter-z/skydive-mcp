@@ -1,7 +1,7 @@
 [project]
 name = "skydive-mcp"
-version = "3.1.0"
-description = "Sky-class cross-platform (Windows / Linux / macOS) desktop control MCP server for all AI Agents"
+version = "4.0.0"
+description = "A11y-first, revision-guarded, anti-self-sight cross-platform desktop control MCP server"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -20,4 +20,4 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["backends"]
-py-modules = ["mcp_server", "fast_actions", "fast_vision"]
+py-modules = ["mcp_server", "desktop_state", "fast_actions", "fast_vision"]
