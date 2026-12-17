@@ -1,7 +1,7 @@
 [project]
 name = "skydive-mcp"
-version = "4.1.0"
-description = "A11y-first, revision-guarded, anti-self-sight desktop control MCP server with Skydive HUD (glow border, screen brush, live subtitles)"
+version = "4.2.0"
+description = "A11y+OCR text-first, 4-in-1 fused, revision-guarded, anti-self-sight desktop control MCP server with Skydive HUD"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -9,6 +9,11 @@ dependencies = [
     "pillow>=10.0.0",
     "uiautomation>=2.0.18; sys_platform == 'win32'",
     "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "winrt-windows-media-ocr>=3.2.1 ; sys_platform == 'win32'",
+    "winrt-windows-graphics-imaging>=3.2.1 ; sys_platform == 'win32'",
+    "winrt-windows-storage-streams>=3.2.1 ; sys_platform == 'win32'",
+    "winrt-windows-globalization>=3.2.1 ; sys_platform == 'win32'",
+    "winrt-windows-foundation-collections>=3.2.1 ; sys_platform == 'win32'",
 ]
 
 [project.scripts]

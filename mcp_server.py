@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""SkyDive MCP Server v4.1 — A11y-First Desktop Control + Live Skydive HUD (Glow Border, Brush & Subtitles).
+"""SkyDive MCP Server v4.2 — A11y+OCR Text-First Desktop Control, 4-in-1 Turn Fusion & Live Skydive HUD.
 
 Zero API Key / Zero External LLM Calls — driven directly by ANY calling Agent's own default model:
-1. `desktop_observe`: 32ms single-IPC native A11y diff (`a11y_diff`, zero image tokens), `hybrid` (A11y + JPEG + SoM),
-   and `vision_zoom` (local high-res crop). Auto-redacts passwords + Spotlighting delimiters.
-2. `desktop_act`: Atomic revision-guarded execution with Win32 `WindowFromPoint` occlusion checks, high-risk
-   `input_required` gate, and automatic post-action `a11y_diff` verification in the same turn.
-3. `desktop_draw`: Expressive anti-aliased Screen Brush canvas (`path`, `curve`, `star`, `heart`, `sparkle`,
-   `callout`, `spotlight`, `circle`, `rect`, `rounded_rect`, `arrow`, `line`, `check`, `cross`, `label`)
-   with neon glow, `ref` element targeting, `append`/`undo`/`clear`, invisible to AI screenshots (`WDA_EXCLUDEFROMCAPTURE`).
-4. `desktop_subtitle`: Cinema-grade floating screen subtitles (`text`, `subtext`, `speaker`, `position`,
-   `font_size`, `accent`, `ttl_ms`, `clear`) for visual answers & live narration.
-5. `desktop_indicator`: Animated neon rainbow screen border + top-center frosted SkyDive status pill
-   (`style='both'|'border'|'badge'|'off'`), auto-illuminated whenever MCP tools are actively operating.
-6. `desktop_app_control`: Window lifecycle (`list`/`launch`/`focus`/`minimize`/`maximize`/`restore`/`close`/
-   `move_resize`/`open_url`) + session access policy.
-7. `desktop_emergency_stop`: Highest-priority kill switch — cancels batches, invalidates revisions, releases
-   stuck keys, and clears all HUD layers immediately.
+1. `desktop_observe`:
+   - `mode='a11y_diff'` (default, ~32ms): single-IPC native A11y semantic tree/diff (zero image tokens).
+   - `mode='ocr'` (~30ms region / ~140ms window): native OS OCR (`Windows.Media.Ocr` / tesseract) returning
+     compact clickable `[o1..oN]` text elements & semantic diffs (ZERO image tokens, ZERO host image offload!).
+   - `mode='vision_zoom'` (~15ms): ultra-fast local high-res crop for opaque pixel/Canvas games.
+   - `mode='hybrid'`: A11y + JPEG + optional Set-of-Mark annotations.
+2. `desktop_act`: 4-in-1 single-turn atomic execution — optional inline `draw` & `subtitle` HUD, revision-guarded
+   action batch (`click_element` supports A11y `[eN]` + OCR `[oN]`, `click`, `drag`, `type`, `key`, `scroll`,
+   `wait` with `timeout_ms`/`ms`/`delay_ms`, `clipboard`, `command`), Win32 `WindowFromPoint` occlusion guard,
+   high-risk `input_required` gate, AND inline post-action `verify_after='a11y_diff'|'ocr'|'vision_zoom'|'pixel'|'hybrid'|'none'`!
+3. `desktop_draw`, `desktop_subtitle`, `desktop_indicator`, `desktop_app_control`, `desktop_emergency_stop`.
 """
 
 from __future__ import annotations
@@ -52,6 +48,7 @@ from backends import (  # noqa: E402
     capture_region_jpeg_mss,
     get_backend,
     normalize_key_combo,
+    ocr_screen_region,
     region_visual_signature,
     signature_diff_ratio,
 )
@@ -59,22 +56,22 @@ from desktop_state import get_state  # noqa: E402
 import fast_actions  # noqa: E402
 
 SUPPORTED_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "skydive-mcp", "version": "4.1.0"}
+SERVER_INFO = {"name": "skydive-mcp", "version": "4.2.0"}
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "desktop_observe",
         "description": (
             "Observe the active or target window/desktop and mint a `revision_id`. "
-            "FASTEST DEFAULT (`mode='a11y_diff'`): reads the native Accessibility Tree in ~30ms via single-IPC "
-            "and returns an ultra-compact text list or semantic DIFF vs `last_revision` (ZERO image tokens, "
-            "automatic password redaction, Spotlighting untrusted-data delimiters). "
-            "Use `mode='hybrid'` or `mode='vision_zoom'` ONLY for Canvas/games/opaque visuals."
+            "TEXT-FIRST (ZERO image tokens, ZERO host image offload): "
+            "`mode='a11y_diff'` (default, ~30ms native Accessibility Tree/diff with password redaction); "
+            "`mode='ocr'` (~30ms region / ~140ms window native OS OCR returning clickable `[o1..oN]` text elements & diff — ideal for Canvas/web/video/games!). "
+            "VISUAL FALLBACK: `mode='vision_zoom'` (~15ms tight local crop) or `mode='hybrid'` (A11y + JPEG + SoM)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["a11y_diff", "hybrid", "vision_zoom"], "default": "a11y_diff"},
+                "mode": {"type": "string", "enum": ["a11y_diff", "ocr", "hybrid", "vision_zoom"], "default": "a11y_diff"},
                 "target_app": {"type": "string", "default": ""},
                 "last_revision": {"type": "string", "default": ""},
                 "query": {"type": "string", "default": ""},
@@ -89,10 +86,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "annotate": {"type": "boolean", "default": False},
                 "include_text": {"type": "boolean", "default": False},
+                "include_a11y": {"type": "boolean", "description": "For vision_zoom: also run A11y inspect (default false for ~15ms crop speed).", "default": False},
                 "max_elements": {"type": "integer", "default": 90, "minimum": 1, "maximum": 250},
                 "monitor": {"type": "integer", "minimum": 0},
-                "max_width": {"type": "integer", "default": 1024, "minimum": 320, "maximum": 2560},
-                "quality": {"type": "integer", "default": 72, "minimum": 20, "maximum": 95},
+                "max_width": {"type": "integer", "default": 1280, "minimum": 320, "maximum": 2560},
+                "quality": {"type": "integer", "default": 76, "minimum": 20, "maximum": 95},
                 "draw_cursor": {"type": "boolean", "default": False},
             },
         },
@@ -100,11 +98,11 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "desktop_act",
         "description": (
-            "Execute one or an atomic batch of desktop actions guarded by `revision_id` anti-race checks, "
-            "pre-delivery Win32 occlusion checks (`WindowFromPoint`), deterministic high-risk confirmation gates, "
-            "auto execution indicator illumination, and automatic post-action verification (`verify_after='a11y_diff'`). "
-            "Action ops: 'click_element' (by ref or name, PREFERRED), 'click', 'drag', 'type', 'key', 'scroll', "
-            "'wait', 'clipboard', 'command'."
+            "4-in-1 single-turn atomic desktop execution: optional inline `draw` & `subtitle` HUD + revision-guarded "
+            "action batch + Win32 `WindowFromPoint` occlusion check + high-risk `input_required` gate + automatic "
+            "post-action verification (`verify_after='a11y_diff'|'ocr'|'vision_zoom'|'pixel'|'hybrid'|'none'`) in ONE call! "
+            "Action ops: 'click_element' (by A11y ref `eN`, OCR ref `oN`, or name), 'click', 'drag', 'type', 'key', "
+            "'scroll', 'wait' (accepts timeout_ms/ms/delay_ms), 'clipboard', 'command'."
         ),
         "inputSchema": {
             "type": "object",
@@ -138,7 +136,32 @@ TOOLS: list[dict[str, Any]] = [
                 "target_app": {"type": "string", "default": ""},
                 "coord_space": {"type": "string", "enum": ["window", "monitor"], "default": "window"},
                 "check_occlusion": {"type": "boolean", "default": True},
-                "verify_after": {"type": "string", "enum": ["a11y_diff", "pixel", "hybrid", "none"], "default": "a11y_diff"},
+                "verify_after": {
+                    "type": "string",
+                    "enum": ["a11y_diff", "ocr", "vision_zoom", "pixel", "hybrid", "none"],
+                    "default": "a11y_diff",
+                },
+                "verify_region": {
+                    "type": "object",
+                    "description": "Optional 0..1000 normalized region {x, y, width, height} for verify_after='ocr' or 'vision_zoom'.",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "width": {"type": "number"},
+                        "height": {"type": "number"},
+                    },
+                },
+                "verify_query": {"type": "string", "description": "Optional text filter for verify_after='ocr'.", "default": ""},
+                "verify_max_width": {"type": "integer", "default": 960, "minimum": 320, "maximum": 2560},
+                "verify_quality": {"type": "integer", "default": 85, "minimum": 20, "maximum": 95},
+                "draw": {
+                    "type": "object",
+                    "description": "Optional inline desktop_draw payload ({shapes, append?, undo?, clear?, ttl_ms?, normalized?, coord_space?}) rendered before actions in the same call.",
+                },
+                "subtitle": {
+                    "type": "object",
+                    "description": "Optional inline desktop_subtitle payload ({text, subtext?, speaker?, position?, font_size?, accent?, ttl_ms?, clear?}) rendered before actions in the same call.",
+                },
                 "settle_ms": {"type": "integer", "default": 80, "minimum": 0, "maximum": 3000},
                 "stop_on_error": {"type": "boolean", "default": True},
                 "confirm_dangerous": {"type": "boolean", "default": False},
@@ -315,6 +338,163 @@ def _map_point(
     return (int(round(gx + (nx / 1000.0) * gw)), int(round(gy + (ny / 1000.0) * gh)))
 
 
+def _compute_region_px(geo: tuple[int, int, int, int], reg: dict[str, Any] | None) -> tuple[int, int, int, int]:
+    gx, gy, gw, gh = geo
+    if not isinstance(reg, dict):
+        return (gx, gy, gw, gh)
+    rx = max(0.0, min(990.0, float(reg.get("x", 0))))
+    ry = max(0.0, min(990.0, float(reg.get("y", 0))))
+    rw = max(10.0, min(1000.0 - rx, float(reg.get("width", 400))))
+    rh = max(10.0, min(1000.0 - ry, float(reg.get("height", 400))))
+    cx = int(round(gx + (rx / 1000.0) * gw))
+    cy = int(round(gy + (ry / 1000.0) * gh))
+    cw = max(32, int(round((rw / 1000.0) * gw)))
+    ch = max(32, int(round((rh / 1000.0) * gh)))
+    return (cx, cy, cw, ch)
+
+
+def _run_ocr_observation(
+    win: Any,
+    geo: tuple[int, int, int, int],
+    reg: dict[str, Any] | None,
+    *,
+    last_revision: str | None = None,
+    max_width: int = 1440,
+    max_elements: int = 120,
+    query: str = "",
+) -> tuple[Any, str, str]:
+    """Run native OS OCR on window or sub-region, mint revision with `[o1..oN]`, return (snap, text, engine)."""
+    state = get_state()
+    t0 = time.monotonic()
+    cx, cy, cw, ch = _compute_region_px(geo, reg)
+    elems, eng = ocr_screen_region(
+        cx,
+        cy,
+        cw,
+        ch,
+        geo,
+        max_width=max_width,
+        max_elements=max_elements,
+        query=query,
+    )
+    snap = state.record_observation(win, geo, elems, source="ocr")
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    tag = f"OCR({eng}) {cw}x{ch}"
+    text_out, _ = state.format_a11y_output(snap, last_revision=last_revision, elapsed_ms=elapsed_ms, extra_tag=tag)
+    return (snap, text_out, eng)
+
+
+def _apply_draw_payload(payload: dict[str, Any], *, default_wid: str | None = None) -> dict[str, Any]:
+    backend = get_backend()
+    state = get_state()
+
+    if bool(payload.get("clear", False)):
+        return backend.draw_screen([], clear=True)
+    if bool(payload.get("undo", False)):
+        return backend.draw_screen([], undo=True)
+
+    raw_shapes = payload.get("shapes")
+    if not isinstance(raw_shapes, list) or not raw_shapes:
+        return {"ok": False, "error": "请提供 shapes 列表，或传 clear=true / undo=true"}
+
+    target_app = str(payload.get("target_app") or "").strip()
+    wid = _resolve_target_window(target_app) if target_app else default_wid
+    coord_space = str(payload.get("coord_space", "window" if (target_app and wid) else "monitor")).lower().strip()
+    normalized = bool(payload.get("normalized", True))
+    append = bool(payload.get("append", False))
+    ttl_ms = max(0, min(120000, int(payload.get("ttl_ms", 6000))))
+
+    gx, gy, gw, gh = _get_active_geo(coord_space, None, wid)
+    resolved: list[dict[str, Any]] = []
+
+    for s in raw_shapes:
+        if not isinstance(s, dict):
+            continue
+        stype = str(s.get("type", "circle")).lower().strip()
+        item: dict[str, Any] = {
+            "type": stype,
+            "color": s.get("color", "cyan"),
+            "thickness": int(s.get("thickness", 4)),
+            "alpha": int(s.get("alpha", 245)),
+            "glow": bool(s.get("glow", True)),
+        }
+        for opt_k in ("fill", "fill_alpha", "closed", "points_count", "inner_ratio", "dim_alpha", "font_size", "text"):
+            if opt_k in s and s[opt_k] is not None:
+                item[opt_k] = s[opt_k]
+
+        if s.get("ref"):
+            elem = state.resolve_ref(str(s["ref"]))
+            if elem is not None:
+                rx, ry, rw, rh = elem.rect
+                cx, cy = rx + rw // 2, ry + rh // 2
+                if stype in ("rect", "rounded_rect"):
+                    item.update({"x": rx - 4, "y": ry - 4, "width": rw + 8, "height": rh + 8})
+                elif stype == "spotlight":
+                    item.update({"x": cx, "y": cy, "width": rw + 24, "height": rh + 24})
+                elif stype in ("callout", "label", "toast"):
+                    item.update({"x": cx, "y": ry, "text": str(s.get("text") or elem.name)})
+                else:
+                    item.update({"x": cx, "y": cy, "radius": int(s.get("radius", max(26, min(rw, rh) // 2 + 10)))})
+                resolved.append(item)
+                continue
+
+        if stype in ("path", "curve") and isinstance(s.get("points"), list):
+            mapped_pts = []
+            for p in s["points"]:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    px, py = _map_point(float(p[0]), float(p[1]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
+                    mapped_pts.append([px, py])
+            if len(mapped_pts) >= 2:
+                item["points"] = mapped_pts
+                resolved.append(item)
+            continue
+
+        if "x" in s and "y" in s:
+            px, py = _map_point(float(s["x"]), float(s["y"]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
+            item["x"] = px
+            item["y"] = py
+        else:
+            continue
+
+        if "x2" in s and "y2" in s:
+            px2, py2 = _map_point(float(s["x2"]), float(s["y2"]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
+            item["x2"] = px2
+            item["y2"] = py2
+
+        if "width" in s and "height" in s:
+            if normalized:
+                item["width"] = int(round((float(s["width"]) / 1000.0) * gw))
+                item["height"] = int(round((float(s["height"]) / 1000.0) * gh))
+            else:
+                item["width"] = int(s["width"])
+                item["height"] = int(s["height"])
+
+        if "radius" in s:
+            item["radius"] = (
+                int(round((float(s["radius"]) / 1000.0) * min(gw, gh)))
+                if (normalized and float(s["radius"]) <= 500 and stype in ("star", "heart", "spotlight") and bool(s.get("normalized_radius", False)))
+                else int(s["radius"])
+            )
+
+        resolved.append(item)
+
+    return backend.draw_screen(resolved, append=append, ttl_ms=ttl_ms)
+
+
+def _apply_subtitle_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    backend = get_backend()
+    return backend.show_subtitle(
+        text=str(payload.get("text") or ""),
+        subtext=str(payload.get("subtext") or ""),
+        speaker=str(payload.get("speaker", "SkyDive")),
+        position=str(payload.get("position", "bottom")).lower().strip(),
+        font_size=max(16, min(56, int(payload.get("font_size", 26)))),
+        accent=str(payload.get("accent", "cyan")),
+        ttl_ms=max(0, min(120000, int(payload.get("ttl_ms", 6500)))),
+        clear=bool(payload.get("clear", False)),
+    )
+
+
 # ---- 1. desktop_observe ----
 
 
@@ -323,18 +503,19 @@ def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
     state = get_state()
 
     mode = str(args.get("mode", "a11y_diff")).lower().strip()
-    if mode not in ("a11y_diff", "hybrid", "vision_zoom"):
+    if mode not in ("a11y_diff", "ocr", "hybrid", "vision_zoom"):
         return _text_result(f"不支持的 observe mode: {mode}", is_error=True)
 
     target_app = str(args.get("target_app") or "").strip()
     last_revision = str(args.get("last_revision") or "").strip() or None
     query = str(args.get("query") or "").strip()
     include_text = bool(args.get("include_text", False))
+    include_a11y = bool(args.get("include_a11y", False))
     max_elements = max(1, min(250, int(args.get("max_elements", 90))))
     mon_raw = args.get("monitor")
     monitor = int(mon_raw) if mon_raw is not None else None
-    max_width = max(320, min(2560, int(args.get("max_width", 1024))))
-    quality = max(20, min(95, int(args.get("quality", 72))))
+    max_width = max(320, min(2560, int(args.get("max_width", 1280 if mode == "ocr" else 1024))))
+    quality = max(20, min(95, int(args.get("quality", 76))))
     annotate = bool(args.get("annotate", False))
     draw_cursor = bool(args.get("draw_cursor", False))
 
@@ -347,6 +528,74 @@ def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
 
     if wid:
         backend.ensure_window_ready(wid)
+
+    # Resolve window metadata cheaply without running UIA when mode is pure OCR or fast vision_zoom!
+    if mode == "ocr":
+        win = backend.get_window_by_id(wid) if wid else None
+        if win is None:
+            top = backend.get_top_target_window()
+            if top is not None:
+                win = backend.get_window_by_id(top[0])
+        if win is not None:
+            allowed, reason = state.check_app_allowed(win.wm_class, win.title)
+            if not allowed:
+                return _text_result(reason, is_error=True)
+        geo = win.rect if (win and win.rect) else backend.get_monitor_geo(monitor)
+        reg = args.get("region") if isinstance(args.get("region"), dict) else None
+        _, text_ocr, eng = _run_ocr_observation(
+            win,
+            geo,
+            reg,
+            last_revision=last_revision,
+            max_width=max_width,
+            max_elements=max_elements,
+            query=query,
+        )
+        if eng == "unavailable":
+            return _text_result("本机未检测到可用原生 OCR 引擎（Windows 需 winrt OCR 包，Linux/macOS 需安装 tesseract）", is_error=True)
+        return _text_result(text_ocr)
+
+    if mode == "vision_zoom":
+        reg = args.get("region")
+        if not isinstance(reg, dict):
+            return _text_result("vision_zoom 模式必须提供 region={x, y, width, height} (0..1000 归一化)", is_error=True)
+        if include_a11y:
+            win, elems = backend.inspect_elements(
+                window_id=wid, max_elements=max_elements, include_text=include_text, include_patterns=False, query=query
+            )
+        else:
+            win = backend.get_window_by_id(wid) if wid else None
+            if win is None:
+                top = backend.get_top_target_window()
+                if top is not None:
+                    win = backend.get_window_by_id(top[0])
+            prev_snap = state.get_snapshot(None)
+            elems = list(prev_snap.elements) if (prev_snap and win and prev_snap.window_id == win.id) else []
+        if win is not None:
+            allowed, reason = state.check_app_allowed(win.wm_class, win.title)
+            if not allowed:
+                return _text_result(reason, is_error=True)
+        geo = win.rect if (win and win.rect) else backend.get_monitor_geo(monitor)
+        snap = state.record_observation(win, geo, elems, source="a11y")
+        cx, cy, cw, ch = _compute_region_px(geo, reg)
+        cursor = backend.get_mouse_position() if draw_cursor else None
+        jpg, img_sz = capture_region_jpeg_mss(
+            cx, cy, cw, ch, max_width=max_width, quality=min(92, max(quality, 82)), cursor_pos=cursor
+        )
+        zoom_note = (
+            f"ZOOM_GEO_PX: ({cx},{cy},{cw},{ch}) | IMG: {img_sz[0]}x{img_sz[1]} | "
+            f"REV: {snap.revision_id} | TOTAL_MS: {int((time.monotonic() - t0) * 1000)}"
+        )
+        if include_a11y:
+            text_tree, _ = state.format_a11y_output(snap, last_revision=last_revision, elapsed_ms=int((time.monotonic() - t0) * 1000))
+            zoom_note = f"{zoom_note}\n{text_tree}"
+        return {
+            "content": [
+                {"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"},
+                {"type": "text", "text": zoom_note},
+            ],
+            "isError": False,
+        }
 
     win, elems = backend.inspect_elements(
         window_id=wid,
@@ -361,39 +610,13 @@ def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
             return _text_result(reason, is_error=True)
 
     geo = win.rect if (win and win.rect) else backend.get_monitor_geo(monitor)
-    snap = state.record_observation(win, geo, elems)
+    snap = state.record_observation(win, geo, elems, source="a11y")
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     text_tree, _ = state.format_a11y_output(snap, last_revision=last_revision, elapsed_ms=elapsed_ms)
 
     if mode == "a11y_diff":
         return _text_result(text_tree)
-
-    content: list[dict[str, Any]] = []
-    if mode == "vision_zoom":
-        reg = args.get("region")
-        if not isinstance(reg, dict):
-            return _text_result("vision_zoom 模式必须提供 region={x, y, width, height} (0..1000 归一化)", is_error=True)
-        rx = max(0.0, min(990.0, float(reg.get("x", 0))))
-        ry = max(0.0, min(990.0, float(reg.get("y", 0))))
-        rw = max(10.0, min(1000.0 - rx, float(reg.get("width", 400))))
-        rh = max(10.0, min(1000.0 - ry, float(reg.get("height", 400))))
-        gx, gy, gw, gh = geo
-        cx = int(round(gx + (rx / 1000.0) * gw))
-        cy = int(round(gy + (ry / 1000.0) * gh))
-        cw = max(32, int(round((rw / 1000.0) * gw)))
-        ch = max(32, int(round((rh / 1000.0) * gh)))
-        cursor = backend.get_mouse_position() if draw_cursor else None
-        jpg, img_sz = capture_region_jpeg_mss(
-            cx, cy, cw, ch, max_width=max_width, quality=min(92, max(quality, 82)), cursor_pos=cursor
-        )
-        content.append({"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"})
-        zoom_note = (
-            f"ZOOM_GEO_PX: ({cx},{cy},{cw},{ch}) | IMG: {img_sz[0]}x{img_sz[1]} | "
-            f"TOTAL_MS: {int((time.monotonic() - t0) * 1000)}"
-        )
-        content.append({"type": "text", "text": f"{zoom_note}\n{text_tree}"})
-        return {"content": content, "isError": False}
 
     jpg, cap_geo, img_sz = backend.capture_monitor_jpeg(
         monitor,
@@ -403,13 +626,17 @@ def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
         draw_cursor=draw_cursor,
         annotations=elems[:60] if annotate else None,
     )
-    content.append({"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"})
     hybrid_note = (
         f"HYBRID_CAPTURE: {cap_geo[2]}x{cap_geo[3]} -> {img_sz[0]}x{img_sz[1]} | "
         f"ANNOTATED={annotate} | TOTAL_MS={int((time.monotonic() - t0) * 1000)}"
     )
-    content.append({"type": "text", "text": f"{hybrid_note}\n{text_tree}"})
-    return {"content": content, "isError": False}
+    return {
+        "content": [
+            {"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"},
+            {"type": "text", "text": f"{hybrid_note}\n{text_tree}"},
+        ],
+        "isError": False,
+    }
 
 
 # ---- 2. desktop_act ----
@@ -419,7 +646,12 @@ def _exec_wait(step: dict[str, Any], active_wid: str | None) -> tuple[bool, Any,
     backend = get_backend()
     wait_for = str(step.get("wait_for", "delay")).lower().strip()
     target = str(step.get("target") or "").strip()
-    timeout_ms = max(50, min(30000, int(step.get("timeout_ms", 3000))))
+    raw_to = step.get("timeout_ms")
+    if raw_to is None:
+        raw_to = step.get("ms")
+    if raw_to is None:
+        raw_to = step.get("delay_ms", 3000)
+    timeout_ms = max(20, min(30000, int(raw_to)))
     t0 = time.monotonic()
     deadline = t0 + (timeout_ms / 1000.0)
 
@@ -538,6 +770,13 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
     )
     pre_sig = region_visual_signature(*pre_geo) if verify_after == "pixel" else b""
 
+    # 4-in-1 Single-Turn Fusion: optionally render inline brush & subtitle BEFORE executing actions!
+    hud_meta: dict[str, Any] = {}
+    if isinstance(args.get("draw"), dict):
+        hud_meta["draw"] = _apply_draw_payload(args["draw"], default_wid=active_wid)
+    if isinstance(args.get("subtitle"), dict):
+        hud_meta["subtitle"] = _apply_subtitle_payload(args["subtitle"])
+
     t0 = time.monotonic()
     step_logs: list[dict[str, Any]] = []
     any_error = False
@@ -620,8 +859,27 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
                     hit = backend.interact_element(
                         name=name, role=role, index=index, action=act_kind, value=val, window_id=active_wid
                     )
-                    ok = hit is not None
-                    detail = hit or f"未找到可见控件「{name}」"
+                    if hit is not None:
+                        ok = True
+                        detail = hit
+                    else:
+                        # Fallback: match against latest OCR/A11y snapshot elements by text substring!
+                        fb_elem = state.find_element_by_name(name, revision_id, index=index)
+                        if fb_elem is not None:
+                            rx, ry, rw, rh = fb_elem.rect
+                            cx, cy = rx + rw // 2, ry + rh // 2
+                            occ_ok, occ_reason = backend.check_occlusion(active_wid, cx, cy) if (check_occ and active_wid) else (True, "")
+                            if not occ_ok:
+                                detail = f"遮挡拦截: {occ_reason}"
+                            elif act_kind == "set_value":
+                                ok = backend.click(cx, cy, "left") and backend.send_key("ctrl+a") and backend.type_text(val, mode="auto")
+                                detail = {"element": fb_elem.name, "ref": fb_elem.ref, "source": "snapshot", "action": "set_value", "value": val}
+                            else:
+                                btn_e = "double" if act_kind == "double" else ("right" if act_kind == "right" else ("hover" if act_kind == "hover" else "left"))
+                                ok = backend.click(cx, cy, btn_e)
+                                detail = {"element": fb_elem.name, "role": fb_elem.role, "ref": fb_elem.ref, "source": "snapshot", "action": act_kind, "px": [cx, cy]}
+                        else:
+                            detail = f"未找到可见控件「{name}」"
                 else:
                     detail = "click_element 必须提供 ref 或 name"
 
@@ -751,13 +1009,20 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
         "act_ms": act_ms,
         "steps": step_logs,
     }
+    if hud_meta:
+        meta_out["hud"] = hud_meta
+
+    verify_region = args.get("verify_region") if isinstance(args.get("verify_region"), dict) else None
+    verify_query = str(args.get("verify_query") or "").strip()
+    verify_max_w = max(320, min(2560, int(args.get("verify_max_width", 960))))
+    verify_qual = max(20, min(95, int(args.get("verify_quality", 85))))
 
     if verify_after in ("a11y_diff", "hybrid"):
         vt0 = time.monotonic()
         shot_wid = active_wid if (active_wid and backend.get_window_by_id(active_wid) is not None) else None
         win_after, elems_after = backend.inspect_elements(window_id=shot_wid, max_elements=90, include_text=False)
         geo_after = win_after.rect if (win_after and win_after.rect) else backend.get_monitor_geo(None)
-        new_snap = state.record_observation(win_after, geo_after, elems_after)
+        new_snap = state.record_observation(win_after, geo_after, elems_after, source="a11y")
         diff_txt, _ = state.format_a11y_output(
             new_snap,
             last_revision=revision_id or (snap_ref.revision_id if snap_ref else None),
@@ -765,9 +1030,40 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
         )
         meta_out["new_revision_id"] = new_snap.revision_id
         if verify_after == "hybrid":
-            jpg, _, _ = backend.capture_monitor_jpeg(window_id=win_after.id if win_after else shot_wid, max_width=1024, quality=72)
+            jpg, _, _ = backend.capture_monitor_jpeg(window_id=win_after.id if win_after else shot_wid, max_width=verify_max_w, quality=verify_qual)
             content.append({"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"})
         content.append({"type": "text", "text": json.dumps(meta_out, ensure_ascii=False) + "\n" + diff_txt})
+    elif verify_after == "ocr":
+        shot_wid = active_wid if (active_wid and backend.get_window_by_id(active_wid) is not None) else None
+        win_after = backend.get_window_by_id(shot_wid) if shot_wid else None
+        geo_after = win_after.rect if (win_after and win_after.rect) else backend.get_monitor_geo(None)
+        new_snap, ocr_txt, eng = _run_ocr_observation(
+            win_after,
+            geo_after,
+            verify_region,
+            last_revision=revision_id or (snap_ref.revision_id if snap_ref else None),
+            max_width=max(verify_max_w, 1280),
+            max_elements=120,
+            query=verify_query,
+        )
+        meta_out["new_revision_id"] = new_snap.revision_id
+        meta_out["ocr_engine"] = eng
+        content.append({"type": "text", "text": json.dumps(meta_out, ensure_ascii=False) + "\n" + ocr_txt})
+    elif verify_after == "vision_zoom":
+        vt0 = time.monotonic()
+        shot_wid = active_wid if (active_wid and backend.get_window_by_id(active_wid) is not None) else None
+        win_after = backend.get_window_by_id(shot_wid) if shot_wid else None
+        geo_after = win_after.rect if (win_after and win_after.rect) else backend.get_monitor_geo(None)
+        prev_elems = list(snap_ref.elements) if (snap_ref and win_after and snap_ref.window_id == win_after.id) else []
+        new_snap = state.record_observation(win_after, geo_after, prev_elems, source="a11y")
+        cx, cy, cw, ch = _compute_region_px(geo_after, verify_region)
+        jpg, img_sz = capture_region_jpeg_mss(cx, cy, cw, ch, max_width=verify_max_w, quality=verify_qual)
+        meta_out["new_revision_id"] = new_snap.revision_id
+        meta_out["zoom_geo_px"] = [cx, cy, cw, ch]
+        meta_out["zoom_img_sz"] = [img_sz[0], img_sz[1]]
+        meta_out["verify_ms"] = int((time.monotonic() - vt0) * 1000)
+        content.append({"type": "image", "data": base64.b64encode(jpg).decode("ascii"), "mimeType": "image/jpeg"})
+        content.append({"type": "text", "text": json.dumps(meta_out, ensure_ascii=False)})
     elif verify_after == "pixel":
         post_sig = region_visual_signature(*pre_geo)
         pdiff = round(signature_diff_ratio(pre_sig, post_sig), 4)
@@ -784,98 +1080,7 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_desktop_draw(args: dict[str, Any]) -> dict[str, Any]:
-    backend = get_backend()
-    state = get_state()
-
-    if bool(args.get("clear", False)):
-        return _text_result(json.dumps(backend.draw_screen([], clear=True), ensure_ascii=False))
-    if bool(args.get("undo", False)):
-        return _text_result(json.dumps(backend.draw_screen([], undo=True), ensure_ascii=False))
-
-    raw_shapes = args.get("shapes")
-    if not isinstance(raw_shapes, list) or not raw_shapes:
-        return _text_result("请提供 shapes 列表，或传 clear=true / undo=true", is_error=True)
-
-    target_app = str(args.get("target_app") or "").strip()
-    wid = _resolve_target_window(target_app) if target_app else None
-    coord_space = str(args.get("coord_space", "window" if wid else "monitor")).lower().strip()
-    normalized = bool(args.get("normalized", True))
-    append = bool(args.get("append", False))
-    ttl_ms = max(0, min(120000, int(args.get("ttl_ms", 6000))))
-
-    gx, gy, gw, gh = _get_active_geo(coord_space, None, wid)
-    resolved: list[dict[str, Any]] = []
-
-    for s in raw_shapes:
-        if not isinstance(s, dict):
-            continue
-        stype = str(s.get("type", "circle")).lower().strip()
-        item: dict[str, Any] = {
-            "type": stype,
-            "color": s.get("color", "cyan"),
-            "thickness": int(s.get("thickness", 4)),
-            "alpha": int(s.get("alpha", 245)),
-            "glow": bool(s.get("glow", True)),
-        }
-        for opt_k in ("fill", "fill_alpha", "closed", "points_count", "inner_ratio", "dim_alpha", "font_size", "text"):
-            if opt_k in s and s[opt_k] is not None:
-                item[opt_k] = s[opt_k]
-
-        # Direct element targeting by `ref`
-        if s.get("ref"):
-            elem = state.resolve_ref(str(s["ref"]))
-            if elem is not None:
-                rx, ry, rw, rh = elem.rect
-                cx, cy = rx + rw // 2, ry + rh // 2
-                if stype in ("rect", "rounded_rect"):
-                    item.update({"x": rx - 4, "y": ry - 4, "width": rw + 8, "height": rh + 8})
-                elif stype == "spotlight":
-                    item.update({"x": cx, "y": cy, "width": rw + 24, "height": rh + 24})
-                elif stype in ("callout", "label", "toast"):
-                    item.update({"x": cx, "y": ry, "text": str(s.get("text") or elem.name)})
-                else:
-                    item.update({"x": cx, "y": cy, "radius": int(s.get("radius", max(26, min(rw, rh) // 2 + 10)))})
-                resolved.append(item)
-                continue
-
-        # Multi-point freehand paths & smooth splines
-        if stype in ("path", "curve") and isinstance(s.get("points"), list):
-            mapped_pts = []
-            for p in s["points"]:
-                if isinstance(p, (list, tuple)) and len(p) >= 2:
-                    px, py = _map_point(float(p[0]), float(p[1]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
-                    mapped_pts.append([px, py])
-            if len(mapped_pts) >= 2:
-                item["points"] = mapped_pts
-                resolved.append(item)
-            continue
-
-        if "x" in s and "y" in s:
-            px, py = _map_point(float(s["x"]), float(s["y"]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
-            item["x"] = px
-            item["y"] = py
-        else:
-            continue
-
-        if "x2" in s and "y2" in s:
-            px2, py2 = _map_point(float(s["x2"]), float(s["y2"]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
-            item["x2"] = px2
-            item["y2"] = py2
-
-        if "width" in s and "height" in s:
-            if normalized:
-                item["width"] = int(round((float(s["width"]) / 1000.0) * gw))
-                item["height"] = int(round((float(s["height"]) / 1000.0) * gh))
-            else:
-                item["width"] = int(s["width"])
-                item["height"] = int(s["height"])
-
-        if "radius" in s:
-            item["radius"] = int(round((float(s["radius"]) / 1000.0) * min(gw, gh))) if (normalized and float(s["radius"]) <= 500 and stype in ("star", "heart", "spotlight") and bool(s.get("normalized_radius", False))) else int(s["radius"])
-
-        resolved.append(item)
-
-    res = backend.draw_screen(resolved, append=append, ttl_ms=ttl_ms)
+    res = _apply_draw_payload(args)
     return _text_result(json.dumps(res, ensure_ascii=False), is_error=not res.get("ok", False))
 
 
@@ -883,26 +1088,7 @@ def _handle_desktop_draw(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_desktop_subtitle(args: dict[str, Any]) -> dict[str, Any]:
-    backend = get_backend()
-    clear = bool(args.get("clear", False))
-    text = str(args.get("text") or "")
-    subtext = str(args.get("subtext") or "")
-    speaker = str(args.get("speaker", "SkyDive"))
-    position = str(args.get("position", "bottom")).lower().strip()
-    font_size = max(16, min(56, int(args.get("font_size", 26))))
-    accent = str(args.get("accent", "cyan"))
-    ttl_ms = max(0, min(120000, int(args.get("ttl_ms", 6500))))
-
-    res = backend.show_subtitle(
-        text=text,
-        subtext=subtext,
-        speaker=speaker,
-        position=position,
-        font_size=font_size,
-        accent=accent,
-        ttl_ms=ttl_ms,
-        clear=clear,
-    )
+    res = _apply_subtitle_payload(args)
     return _text_result(json.dumps(res, ensure_ascii=False), is_error=not res.get("ok", False))
 
 

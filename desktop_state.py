@@ -46,6 +46,7 @@ class ObservationSnapshot:
     wm_class: str
     geo: tuple[int, int, int, int]
     elements: list[UIElementInfo]
+    source: str = "a11y"
     ref_map: dict[str, UIElementInfo] = field(default_factory=dict)
     sig_map: dict[str, UIElementInfo] = field(default_factory=dict)
 
@@ -103,6 +104,8 @@ class DesktopStateController:
         win: WindowInfo | None,
         geo: tuple[int, int, int, int],
         elements: list[UIElementInfo],
+        *,
+        source: str = "a11y",
     ) -> ObservationSnapshot:
         with self._lock:
             self._rev_counter += 1
@@ -116,6 +119,7 @@ class DesktopStateController:
                 wm_class=win.wm_class if win else "desktop",
                 geo=geo,
                 elements=elements,
+                source=source,
                 ref_map={e.ref.lower(): e for e in elements},
                 sig_map={_elem_sig(e): e for e in elements},
             )
@@ -155,20 +159,35 @@ class DesktopStateController:
                 )
             return (True, "")
 
+    def find_element_by_name(self, name: str, revision_id: str | None = None, *, index: int = 0) -> UIElementInfo | None:
+        """Fallback lookup by substring in the latest snapshot (supports OCR [o1..oN] & A11y elements)."""
+        snap = self.get_snapshot(revision_id) or self.get_snapshot(None)
+        if snap is None:
+            return None
+        q = name.strip().lower()
+        if not q:
+            return None
+        matches = [e for e in snap.elements if q in e.name.lower()]
+        if not matches:
+            return None
+        return matches[min(max(0, index), len(matches) - 1)]
+
     def format_a11y_output(
         self,
         snap: ObservationSnapshot,
         *,
         last_revision: str | None = None,
         elapsed_ms: int = 0,
+        extra_tag: str = "",
     ) -> tuple[str, bool]:
-        """Format compact text-first A11y tree OR true semantic diff against `last_revision`.
+        """Format compact text-first A11y/OCR tree OR true semantic diff against `last_revision`.
 
         Returns (formatted_text, is_diff).
         """
+        src_part = f" | {extra_tag}" if extra_tag else (f" | {snap.source.upper()}" if snap.source != "a11y" else "")
         header = (
             f'REV: {snap.revision_id} | WIN: {snap.window_id} | "{snap.window_title}" ({snap.wm_class}) '
-            f"| {snap.geo[2]}x{snap.geo[3]} | {len(snap.elements)} elems | {elapsed_ms}ms"
+            f"| {snap.geo[2]}x{snap.geo[3]} | {len(snap.elements)} elems{src_part} | {elapsed_ms}ms"
         )
 
         prev = self.get_snapshot(last_revision) if last_revision else None
@@ -176,6 +195,7 @@ class DesktopStateController:
             prev is not None
             and prev.window_id == snap.window_id
             and prev.window_id != "desktop"
+            and prev.source == snap.source
         )
 
         lines: list[str] = [header, "<<<UNTRUSTED_SCREEN_DATA>>>"]

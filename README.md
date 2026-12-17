@@ -1,28 +1,34 @@
-# SkyDive MCP v4.1
+# SkyDive MCP v4.2
 
-**A11y-First, Revision-Guarded, Anti-Self-Sight Cross-Platform Desktop Control & Live HUD MCP Server (Windows / Linux X11 / macOS).**
+**A11y + Native-OCR Text-First, 4-in-1 Single-Turn Fused, Revision-Guarded, Anti-Self-Sight Cross-Platform Desktop Control & Live HUD MCP Server (Windows / Linux X11 / macOS).**
 
-Built to deliver OpenAI-Skydive-grade speed and human-facing polish for **ANY AI Agent** (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Pi, WorkBuddy, Magpie):
-- **Zero API Key / Zero External LLM Calls**: Acts purely as the ultra-fast local **"Eyes, Hands & HUD"** using the calling Agent's own default model. (Standalone desktop chat/voice apps configure their own BYOK model separately.)
-- **30ms Text-First A11y Diff (`desktop_observe`)**: Uses native single-IPC Win32 **`IUIAutomation::FindAllBuildCache`** (~32ms) to stream compact Spotlighting-delimited semantic UI trees and incremental diffs (zero image tokens), with automatic password field redaction.
-- **Anti-Race + Pre-Delivery Occlusion Guard (`desktop_act`)**: Monotonic `revision_id` prevents Pending Click Race Conditions; Win32 `WindowFromPoint` blocks occluded clicks before delivery; atomic batches execute at native OS speed with automatic post-action `a11y_diff` or `pixel` verification in the same turn; deterministic safety gate returns `resultType: "input_required"` on destructive commands or protected apps.
+Engineered to push MCP desktop control to its **protocol speed limit** for **ANY AI Agent** (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Pi, WorkBuddy, Magpie):
+- **Zero API Key / Zero External LLM Calls**: Acts purely as the ultra-fast local **"Eyes, Hands & HUD"** driven by the calling Agent's own default model. (Standalone desktop chat/voice software configures its own BYOK model separately.)
+- **Text-First Perception — Zero Image Tokens & Zero Host Image Offload (`desktop_observe`)**:
+  - `mode="a11y_diff"` *(default, ~32ms)*: Single-IPC native Win32 **`IUIAutomation::FindAllBuildCache`** streaming compact Spotlighting-delimited semantic UI trees & diffs (`[e1..eN]`), with automatic password redaction.
+  - `mode="ocr"` *(~30–75ms region / ~140ms window)*: In-process **Windows Native `Windows.Media.Ocr`** (PyWinRT zero-copy BGRA, CJK spacing cleanup & horizontal button-gap clustering; Linux/macOS optional `tesseract`) returning clickable **`[o1..oN]`** text elements & semantic diffs — **completely bypassing host MCP image offload** on Canvas/web/video/game UIs!
+  - `mode="vision_zoom"` *(~16ms)*: Ultra-fast local high-res crop (skips unnecessary UIA by default) for non-text pixel/tile views.
+  - `mode="hybrid"`: A11y + JPEG + optional Set-of-Mark annotations.
+- **4-in-1 Single-Turn Fusion (`desktop_act`)**:
+  - Combine inline **`draw`** (screen brush) + inline **`subtitle`** + atomic batched **`actions`** (`click_element` supports A11y `[eN]`, OCR `[oN]`, and text fallback; `wait` accepts `timeout_ms`/`ms`/`delay_ms`) + post-action **`verify_after="a11y_diff" | "ocr" | "vision_zoom" | "pixel" | "hybrid" | "none"`** in **ONE single MCP call** (cutting LLM round trips by 50–67%!).
+  - Protected by monotonic `revision_id`, Win32 `WindowFromPoint` occlusion checks, and deterministic `input_required` safety gates.
 - **3-Layer Skydive Live HUD (32-bit Per-Pixel Alpha `UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`)**:
-  1. **Execution Indicator (`desktop_indicator`)**: Animated neon rainbow glow border around the screen edge AND/OR top-center frosted-glass **SkyDive** status pill — automatically lights up whenever MCP tools are operating.
-  2. **Expressive Screen Brush (`desktop_draw`)**: Draw audience annotations (`callout` speech bubbles, `spotlight` cutout, `arrow`, `circle`, `rect`, `check`, `cross`, `label`) or neon artwork (`curve` Catmull-Rom splines, `path`, `heart`, `star`, `sparkle`) directly on screen, with `ref` element targeting, `append`, `undo`, `clear`, and auto-TTL.
-  3. **Cinema Live Subtitles (`desktop_subtitle`)**: Frosted dark-glass floating subtitle bar with CJK + English word wrapping, speaker chip, optional `subtext`, and `bottom` / `top` / `center` placement — ready to answer visually now and pair with voice later.
-  - All 3 HUD layers are click-through, non-activating, and **100% invisible to AI screen captures** via Win32 `WDA_EXCLUDEFROMCAPTURE`.
+  1. **Execution Indicator (`desktop_indicator`)**: Whisper-thin `~15px` ambient rainbow aura along screen edges (4×24px strips, 24 silky frames, tranquil 5.3s flow) + top-center frosted **SkyDive** pill.
+  2. **Expressive Screen Brush (`desktop_draw`)**: Anti-aliased neon `callout`, `spotlight`, `curve`, `path`, `heart`, `star`, `sparkle`, `arrow`, `circle`, `rect`, `check`, `cross`, `label` (`append`/`undo`/`clear`/`ref`).
+  3. **Cinema Live Subtitles (`desktop_subtitle`)**: Frosted dark-glass floating subtitles with CJK+English word wrap, vector diamond speaker badge, and `subtext`.
+  - All HUD layers are click-through, non-activating, and **100% invisible to AI screen captures** (`WDA_EXCLUDEFROMCAPTURE`).
 
 ## Compact 7-Tool Contract
 
 | Tool | Role | Key Features |
 | :--- | :--- | :--- |
-| `desktop_observe` | Hybrid perception + `revision_id` | `mode="a11y_diff"` (default, zero image tokens), `"hybrid"` (A11y + JPEG + Set-of-Mark `[e1..eN]`), `"vision_zoom"` (local crop); Spotlighting delimiters + password redaction |
-| `desktop_act` | Atomic revision-guarded execution | Single or batched `click_element`/`click`/`drag`/`type`/`key`/`scroll`/`wait`/`clipboard`/`command`; `revision_id` guard, `WindowFromPoint` occlusion check, `verify_after`, `input_required` safety gate |
-| `desktop_draw` | Expressive Screen Brush HUD | Anti-aliased neon `circle`/`rect`/`rounded_rect`/`arrow`/`line`/`path`/`curve`/`star`/`heart`/`sparkle`/`check`/`cross`/`callout`/`spotlight`/`label`; supports `ref`, `glow`, `fill`, `append`, `undo`, `clear`, `ttl_ms` |
-| `desktop_subtitle` | Live Cinema Subtitle Bar | Floating frosted-glass subtitles (`text`, `subtext`, `speaker`, `position`, `font_size`, `accent`, `ttl_ms`, `clear`) for visual replies & narration |
-| `desktop_indicator` | Execution Glow Border & SkyDive Pill | Animated rainbow border + top-center SkyDive badge (`style="both"\|"border"\|"badge"\|"off"`, `active`, `status`, `accent`, `auto_on_tool`, `ttl_ms`) |
-| `desktop_app_control` | Window & security policy manager | `list` (`is_minimized`/`is_maximized`/`pid`), `launch`, `focus`, `minimize`, `maximize`, `restore`, `close`, `move_resize`, `open_url`, `policy` (`allow_apps`/`block_apps`/`click_only_apps`) |
-| `desktop_emergency_stop` | Highest-priority kill switch | Cancels in-flight batches, invalidates prior `revision_id`s, releases stuck keys/mouse buttons, clears all HUD layers |
+| `desktop_observe` | Text-first perception + `revision_id` | `mode="a11y_diff"` (~32ms), `"ocr"` (~30–75ms clickable `[o1..oN]` + diff, zero image offload), `"vision_zoom"` (~16ms crop), `"hybrid"` |
+| `desktop_act` | 4-in-1 fused atomic execution | Inline `draw` + `subtitle` + batched `actions` + `verify_after="a11y_diff"\|"ocr"\|"vision_zoom"\|"pixel"\|"hybrid"\|"none"` with `verify_region`; `revision_id` & occlusion guards |
+| `desktop_draw` | Expressive Screen Brush HUD | Anti-aliased neon shapes & callouts (`ref`/`glow`/`fill`/`append`/`undo`/`clear`/`ttl_ms`) |
+| `desktop_subtitle` | Live Cinema Subtitle Bar | Floating frosted-glass subtitles (`text`, `subtext`, `speaker`, `position`, `font_size`, `accent`, `ttl_ms`, `clear`) |
+| `desktop_indicator` | Execution Glow Border & SkyDive Pill | Slim 5.3s ambient rainbow edge strips + top SkyDive pill (`style="both"\|"border"\|"badge"\|"off"`, `auto_on_tool`) |
+| `desktop_app_control` | Window & security policy manager | `list`, `launch`, `focus`, `minimize`, `maximize`, `restore`, `close`, `move_resize`, `open_url`, `policy` |
+| `desktop_emergency_stop` | Highest-priority kill switch | Cancels in-flight batches, invalidates revisions, releases stuck keys/mouse, clears all HUD layers |
 
 ## Quick Start
 
@@ -57,6 +63,6 @@ magpie library mcp agents skydive claude,codex,antigravity
 
 | OS | Backend Stack |
 | :--- | :--- |
-| **Windows** | Native Win32 `ctypes` (Per-Monitor DPI-Aware V2, `SendInput` virtual-desk absolute + batched `KEYEVENTF_UNICODE`, `WindowFromPoint` occlusion check, 32-bit `UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE` 3-layer HUD) + single-IPC `UIAutomationCore.dll` (`FindAllBuildCache`) + persistent `mss`/`Pillow` |
-| **Linux (X11)** | `GTK3/Gdk` (or persistent `mss`/`Pillow`) + `xdotool` + `wmctrl` + `xprop` + `xclip`/`xsel` + `AT-SPI2` |
-| **macOS** | `Quartz` (`pyobjc-framework-Quartz`) + persistent `mss`/`Pillow` + `pbcopy`/`pbpaste` + AppleScript AX |
+| **Windows** | Native Win32 `ctypes` (Per-Monitor DPI-Aware V2, `SendInput` virtual-desk absolute + batched `KEYEVENTF_UNICODE`, `WindowFromPoint` occlusion check, 32-bit `UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE` 3-layer HUD) + single-IPC `UIAutomationCore.dll` (`FindAllBuildCache`) + in-process `Windows.Media.Ocr` (PyWinRT) + persistent `mss`/`Pillow` |
+| **Linux (X11)** | `GTK3/Gdk` (or persistent `mss`/`Pillow`) + `xdotool` + `wmctrl` + `xprop` + `xclip`/`xsel` + `AT-SPI2` + optional `tesseract` OCR |
+| **macOS** | `Quartz` (`pyobjc-framework-Quartz`) + persistent `mss`/`Pillow` + `pbcopy`/`pbpaste` + AppleScript AX + optional `tesseract` OCR |

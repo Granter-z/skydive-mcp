@@ -16,6 +16,7 @@ from .base import (
     is_skydive_window,
     normalize_key_combo,
 )
+from .ocr import ocr_screen_region
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -30,7 +31,8 @@ def _get_mss():
     if sct is None:
         import mss
 
-        sct = mss.mss()
+        cls = getattr(mss, "MSS", mss.mss)
+        sct = cls()
         _MSS_LOCAL.sct = sct
     return sct
 
@@ -173,6 +175,7 @@ __all__ = [
     "in_rect",
     "is_skydive_window",
     "normalize_key_combo",
+    "ocr_screen_region",
     "region_visual_signature",
     "signature_diff_ratio",
 ]
