@@ -209,11 +209,12 @@ class DesktopBackend(ABC):
     def capture_monitor_jpeg(
         self,
         monitor: int | None = None,
-        max_width: int = 1280,
-        quality: int = 75,
+        max_width: int = 1024,
+        quality: int = 72,
         *,
         window_id: str | None = None,
         draw_cursor: bool = False,
+        annotations: list[UIElementInfo] | None = None,
     ) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
         """Capture a monitor or specific window as JPEG bytes.
 
@@ -250,7 +251,6 @@ class DesktopBackend(ABC):
             return self.ensure_target_window_focused()
         if not self.focus_window_by_id(window_id):
             raise RuntimeError(f"目标窗口不存在或无法聚焦: {window_id}")
-        time.sleep(0.06)
         w = self.get_window_by_id(window_id)
         if w is not None and w.rect is not None and not w.is_minimized:
             return (w.id, *w.rect)
@@ -412,6 +412,7 @@ class DesktopBackend(ABC):
         window_id: str | None = None,
         max_elements: int = 120,
         include_text: bool = False,
+        include_patterns: bool = False,
         query: str = "",
     ) -> tuple[WindowInfo | None, list[UIElementInfo]]:
         """Inspect actionable UI elements in the active or target window."""
@@ -444,8 +445,9 @@ class DesktopBackend(ABC):
         else:
             _, elems = self.inspect_elements(
                 window_id=window_id,
-                max_elements=250,
+                max_elements=200,
                 include_text=True,
+                include_patterns=False,
                 query=name,
             )
             target_low = name.strip().lower()

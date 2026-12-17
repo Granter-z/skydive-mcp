@@ -210,11 +210,12 @@ class LinuxBackend(DesktopBackend):
     def capture_monitor_jpeg(
         self,
         monitor: int | None = None,
-        max_width: int = 1280,
-        quality: int = 75,
+        max_width: int = 1024,
+        quality: int = 72,
         *,
         window_id: str | None = None,
         draw_cursor: bool = False,
+        annotations: list[UIElementInfo] | None = None,
     ) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
         if window_id:
             ready = self.ensure_window_ready(window_id)
@@ -224,7 +225,7 @@ class LinuxBackend(DesktopBackend):
         else:
             gx, gy, gw, gh = self.get_monitor_geo(monitor)
 
-        if self._gdk is not None and not draw_cursor:
+        if self._gdk is not None and not draw_cursor and not annotations:
             root = self._gdk.get_default_root_window()
             if root is not None:
                 pb = self._gdk.pixbuf_get_from_window(root, gx, gy, gw, gh)
@@ -242,7 +243,7 @@ class LinuxBackend(DesktopBackend):
 
         cursor = self.get_mouse_position() if draw_cursor else None
         jpg, img_size = capture_region_jpeg_mss(
-            gx, gy, gw, gh, max_width=max_width, quality=quality, cursor_pos=cursor
+            gx, gy, gw, gh, max_width=max_width, quality=quality, cursor_pos=cursor, annotations=annotations
         )
         return jpg, (gx, gy, gw, gh), img_size
 
@@ -561,6 +562,7 @@ class LinuxBackend(DesktopBackend):
         window_id: str | None = None,
         max_elements: int = 120,
         include_text: bool = False,
+        include_patterns: bool = False,
         query: str = "",
     ) -> tuple[WindowInfo | None, list[UIElementInfo]]:
         if window_id:

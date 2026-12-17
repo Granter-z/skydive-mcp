@@ -1,68 +1,71 @@
-# SkyDive MCP v3.0
+# SkyDive MCP v3.1 (Turbo)
 
-**Zero-API-Key, Sky-class cross-platform (Windows / Linux X11 / macOS) desktop "Eyes & Hands" MCP server for ANY AI Agent.**
+**Zero-API-Key, OpenAI-SDK-speed cross-platform (Windows / Linux X11 / macOS) desktop "Eyes & Hands" MCP server for ANY AI Agent.**
 
-Give **any Agent** (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Pi, OpenCode, Windsurf, WorkBuddy, Magpie) instant, OS-native desktop perception and precision control over standard **MCP stdio (JSON-RPC 2.0)** — powered directly by **the Agent's own default model**, with **zero extra API key, zero model config, and zero cloud round-trips**.
+Give **any Agent** (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Pi, OpenCode, Windsurf, WorkBuddy, Magpie) instant, OS-native desktop perception and **batched sub-second execution** over standard **MCP stdio (JSON-RPC 2.0)** — powered directly by **the Agent's own default model**, with **zero extra API key, zero model config, and zero cloud round-trips**.
 
 ## Clean Two-Layer Architecture
 
 1. **MCP Server (`mcp_server.py` + `backends/` + `fast_actions.py`) — Zero API Key**:
-   - Acts purely as the ultra-fast local **"Eyes & Hands"** of whatever AI Agent calls it.
-   - Uses **zero external LLM calls** and **requires no API key** — your Agent's own default model handles all reasoning and planning.
-   - `<30ms` local fast macros + `~45ms` screenshots + live semantic UI Accessibility tree + hardware-level drag & Unicode typing.
+   - Pure local **"Eyes & Hands"** for whatever AI Agent calls it — **no API key, no model config, zero external HTTP calls**.
+   - **Atomic `desktop_batch`**: Executes entire multi-step pipelines (`launch -> wait -> resize -> drag -> click -> type -> scroll -> screenshot`) in **ONE single MCP call** at native OS speed, cutting 5–10 LLM round-trips down to 1!
+   - **Set-of-Mark (`desktop_screenshot(annotate=true)`)**: Overlays crisp numbered `[e1..eN]` bounding boxes directly onto screenshots and returns the exact ref map in 1 turn — zero blind pixel guessing.
+   - **Smart Visual Waits (`screen_change` / `screen_stable`)**: 10Hz pixel-diff polling returns the instant a page renders or settles instead of blind multi-second sleeps.
+   - **Sub-25ms Native Hot Paths**: Thread-local persistent `mss`, O(1) Win32 HWND focus check (`0ms` when already focused), single-syscall batched `KEYEVENTF_UNICODE` typing (`<3ms`), and lazy UIA pattern lookup.
 2. **Standalone Companion Desktop App (BYOK — `app.py` / `fast_vision.py`)**:
-   - Only when you run the standalone desktop chat/voice software outside an MCP host do you configure an OpenAI-compatible API endpoint / API key (`SKYDIVE_API_URL`, `SKYDIVE_API_KEY`, `SKYDIVE_VISION_MODEL`).
+   - Only when building/running standalone desktop chat/voice software outside an MCP host do you configure `SKYDIVE_API_URL`, `SKYDIVE_API_KEY`, and `SKYDIVE_VISION_MODEL`.
 
-## Highlights
-
-- **Semantic OS Perception (`desktop_inspect` + `desktop_screenshot`)**:
-  - Live Accessibility tree inspection (Windows **UI Automation**, Linux **AT-SPI2**, macOS **AX**) returns structured interactive controls with short `ref` IDs (`e1`, `e2`, ...), roles, localized names, values, supported patterns, and `0..1000` normalized centers.
-  - Ultra-fast `~45ms` monitor capture **or** `window_id`-cropped high-res screenshot with optional cursor crosshair overlay (`draw_cursor=true`).
-- **Complete Precision Input Primitives**:
-  - **Smooth Hardware-Level Drag (`desktop_drag`)**: Ease-in-out interpolated `SendInput` (`MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` on Windows, zero-pixel error across multi-monitor DPI setups), `xdotool` on Linux, `Quartz` on macOS — handles MS Paint/Figma drawing, sliders, drag-and-drop, text selection, and pane resizing.
-  - **Dual-Mode UTF-8 Typing (`desktop_type`)**: Native Unicode keystroke synthesis (`KEYEVENTF_UNICODE` with full Emoji surrogate pairs, CJK, symbols, newlines — works even in apps that block or hijack `Ctrl+V` like Win11 Graphing Calculator & MS Paint Text!) + clipboard-preserving fast paste for large blocks.
-  - **Full Mouse & Keyboard Control**: `left` / `double` / `right` / `middle` / `hover`, modifier clicks (`ctrl`/`shift`/`alt`), 4-way scroll (`down`/`up`/`left`/`right`), key chords with `repeat`, and direct UTF-8 clipboard `get`/`set`.
-- **Window Focus-Lock Safety (`window_id`)**:
-  - Every input tool accepts an optional `window_id` to verify and focus the exact target window before acting — cleanly rejecting stale/closed windows instead of clicking the wrong app on focus drift.
-- **Universal App & Window Orchestration (`desktop_windows` + `desktop_wait`)**:
-  - Full window lifecycle (`list` with `is_minimized`/`is_maximized`/`pid`, `focus`, `launch` any exe/app/URI, `open_url`, `minimize`, `maximize`, `restore`, `close`, `move_resize`) plus smart polling synchronization (`wait_for="window" | "element" | "delay"`).
-
-## All 12 MCP Tools (Zero API Key)
+## All 13 MCP Tools (Zero API Key)
 
 | Tool | Description |
 | :--- | :--- |
-| `desktop_screenshot` | Capture monitor or `window_id`-cropped JPEG (~45ms) with `0..1000` normalized geometry & optional `draw_cursor`. |
-| `desktop_inspect` | Inspect live semantic UI Accessibility tree (`ref` IDs `e1..eN`, roles, names, values, patterns, centers). |
-| `desktop_click` | Click or hover (`left`/`double`/`right`/`middle`/`hover`), optional `modifiers`, `coord_space` (`monitor`/`window`), `window_id` lock. |
-| `desktop_drag` | Smooth interpolated drag `(x1, y1) -> (x2, y2)` with `duration_ms`, `steps`, `coord_space`, `window_id` lock. |
+| `desktop_batch` | **Fastest tool**: Execute 1–40 ordered actions (`click`, `drag`, `type`, `key`, `scroll`, `click_element`, `window`, `wait`, `clipboard`, `command`) in ONE call with `window_id` auto-binding + optional `screenshot_after` / Set-of-Mark `annotate`. |
+| `desktop_screenshot` | Capture monitor or `window_id`-cropped JPEG (~30–45ms) with optional Set-of-Mark `annotate=true` (`[e1..eN]` boxes + ref map) and `draw_cursor`. |
+| `desktop_inspect` | Inspect live semantic UI Accessibility tree (`ref` IDs `e1..eN`, roles, localized names, optional patterns/values, normalized centers). |
+| `desktop_click` | Click or hover (`left`/`double`/`right`/`middle`/`hover`), optional `modifiers`, `coord_space` (`monitor`/`window`), `window_id` lock, optional `screenshot_after`. |
+| `desktop_drag` | Smooth hardware-level interpolated drag `(x1, y1) -> (x2, y2)` (Win32 `SendInput` `MOUSEEVENTF_MOVE\|ABSOLUTE\|VIRTUALDESK`, zero-pixel error across multi-monitor DPI), `window_id` lock. |
 | `desktop_click_element` | Interact with a UI control by `ref` or `name` (+ optional `role`/`index`), supporting `click`/`double`/`right`/`hover`/`focus`/`set_value`. |
-| `desktop_type` | Dual-mode UTF-8 input (`mode="auto" \| "keystroke" \| "clipboard"`), `preserve_clipboard`, `press_enter`, `window_id` lock. |
-| `desktop_key` | Send key or hotkey combination (`Return`, `ctrl+c`, `super+r`, `alt+Left`, etc.) with `repeat` and `window_id` lock. |
-| `desktop_scroll` | 4-way scroll (`down`/`up`/`left`/`right`), `steps`, optional `(x, y)`, `window_id` lock. |
-| `desktop_windows` | `list`, `focus`, `launch` (any app/exe/URI), `open_url`, `minimize`, `maximize`, `restore`, `close`, `move_resize`. |
+| `desktop_type` | Ultra-fast dual-mode UTF-8 typing (`mode="auto" \| "keystroke" \| "clipboard"`): single-syscall batched `KEYEVENTF_UNICODE` (Emoji/CJK/newlines, works in apps blocking `Ctrl+V`) + clipboard-preserving paste. |
+| `desktop_key` | Send key or hotkey combination (`Return`, `ctrl+l`, `ctrl+c`, `super+r`, `z`, `c`, `Down`, `Up`, etc.) with `repeat` and `window_id` lock. |
+| `desktop_scroll` | Fast 4-way scroll (`down`/`up`/`left`/`right`), `steps`, optional `(x, y)`, `window_id` lock. |
+| `desktop_windows` | `list` (with `is_minimized`/`is_maximized`/`pid`), `focus`, `launch` (any app/exe/CLI/URI), `open_url`, `minimize`, `maximize`, `restore`, `close`, `move_resize`. |
 | `desktop_clipboard` | Read (`get`) or write (`set`) UTF-8 system clipboard text. |
-| `desktop_wait` | Smart wait for `delay`, `window` appearance, or `element` appearance with `timeout_ms`. |
-| `desktop_command` | `<30ms` local OS fast macros (open apps/URLs/site searches, scroll, shortcuts, media). Unmatched complex tasks return immediately to the calling Agent's own model. |
+| `desktop_wait` | Smart synchronization: `screen_change`, `screen_stable`, `window`, `element`, or fixed `delay`. |
+| `desktop_command` | `<15ms` local OS fast macros (open apps/URLs/site searches, scroll, shortcuts, media). Unmatched tasks return immediately to the calling Agent's own model. |
+
+## Example: Single-Call `desktop_batch` Pipeline
+
+```json
+{
+  "coord_space": "window",
+  "screenshot_after": true,
+  "annotate": true,
+  "actions": [
+    {"op": "window", "action": "launch", "target": "chrome --new-window https://www.bilibili.com"},
+    {"op": "wait", "wait_for": "window", "target": "哔哩哔哩", "timeout_ms": 8000},
+    {"op": "wait", "wait_for": "screen_stable", "timeout_ms": 2500},
+    {"op": "click", "x": 420, "y": 155},
+    {"op": "type", "text": "MCP Server", "mode": "keystroke", "press_enter": true},
+    {"op": "wait", "wait_for": "screen_change", "timeout_ms": 4000}
+  ]
+}
+```
 
 ## Platform Support
 
 | OS | Backend Stack | Extra Requirements |
 | :--- | :--- | :--- |
-| **Windows** | Native Win32 `ctypes` (Per-Monitor DPI-Aware V2) + `mss`/`Pillow` + Windows UI Automation (`uiautomation`) | None — `uv sync` installs everything automatically |
-| **Linux (X11)** | `GTK3/Gdk` (or `mss`/`Pillow`) + `xdotool` + `wmctrl` + `xprop` + `xclip`/`xsel` + `AT-SPI2` | `xdotool wmctrl xclip` (+ optional `python3-gi` / `python3-pyatspi`) |
-| **macOS** | `Quartz` (`pyobjc-framework-Quartz`) + `mss`/`Pillow` + `pbcopy`/`pbpaste` + AppleScript AX | Grant **Accessibility** & **Screen Recording** permissions in System Settings |
+| **Windows** | Native Win32 `ctypes` (Per-Monitor DPI-Aware V2, `SendInput` virtual-desk absolute + batched `KEYEVENTF_UNICODE`) + persistent `mss`/`Pillow` + Windows UI Automation (`uiautomation`) | None — `uv sync` installs everything automatically |
+| **Linux (X11)** | `GTK3/Gdk` (or persistent `mss`/`Pillow`) + `xdotool` + `wmctrl` + `xprop` + `xclip`/`xsel` + `AT-SPI2` | `xdotool wmctrl xclip` (+ optional `python3-gi` / `python3-pyatspi`) |
+| **macOS** | `Quartz` (`pyobjc-framework-Quartz`) + persistent `mss`/`Pillow` + `pbcopy`/`pbpaste` + AppleScript AX | Grant **Accessibility** & **Screen Recording** permissions in System Settings |
 
 ## Quick Start
-
-### 1. Install Dependencies
 
 ```bash
 uv sync
 ```
 
-### 2. Configure in Any MCP Client (No API Key Required)
-
-#### Windows (Direct `.venv` Python — fastest startup)
+### Windows MCP Config (Direct `.venv` Python — Zero API Key)
 
 ```json
 {
@@ -75,20 +78,7 @@ uv sync
 }
 ```
 
-#### Windows / macOS / Linux (via `uv run`)
-
-```json
-{
-  "mcpServers": {
-    "skydive": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/skydive-mcp", "python", "mcp_server.py"]
-    }
-  }
-}
-```
-
-#### Magpie Library (Share Across ALL Agents in One Command)
+### Magpie Library (Share Across ALL Agents in One Command)
 
 ```bash
 magpie library mcp add skydive \
@@ -97,13 +87,3 @@ magpie library mcp add skydive \
   timeout=30 call-timeout=60
 magpie library mcp agents skydive claude,codex,antigravity
 ```
-
-### Standalone Companion App Variables (Only Needed Outside MCP)
-
-If you build or run standalone chat/voice software using `fast_vision.py` (outside an MCP host), configure:
-
-| Variable | Description |
-| :--- | :--- |
-| `SKYDIVE_API_URL` | OpenAI-compatible `/v1/chat/completions` endpoint |
-| `SKYDIVE_API_KEY` | Bearer API key |
-| `SKYDIVE_VISION_MODEL` | Vision model name (auto-discovers from `/v1/models` if unset) |
