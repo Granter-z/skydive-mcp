@@ -1,7 +1,7 @@
-"""Streaming line-by-line visual desktop executor with 0-1000 normalized coordinates.
+"""Cross-platform streaming line-by-line visual desktop executor with 0-1000 normalized coordinates.
 
 Replaces fragile JSON output with an unbreakable one-command-per-line SSE stream:
-- click X Y / double X Y / right X Y   (0..1000 normalized -> active monitor X11 pixels)
+- click X Y / double X Y / right X Y   (0..1000 normalized -> active monitor desktop pixels)
 - key COMBO
 - type TEXT
 - scroll DY [X Y]
@@ -11,13 +11,17 @@ Replaces fragile JSON output with an unbreakable one-command-per-line SSE stream
 - delegate
 - say TEXT
 
-Each completed line runs immediately while the model is still streaming the rest.
+Supports configurable OpenAI-compatible Vision endpoints via environment variables:
+- SKYDIVE_API_URL (default: http://127.0.0.1:3425/v1/chat/completions)
+- SKYDIVE_API_KEY (optional Bearer token)
+- SKYDIVE_VISION_MODEL (optional default model override)
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import time
 import urllib.error
@@ -25,21 +29,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
-import gi
+from backends import get_backend
 
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk
-
-from fast_actions import (
-    _open_url_and_raise_browser,
-    _run_xdotool,
-    ensure_pointer_in_target_window,
-    ensure_target_window_focused,
-    get_top_target_window,
-    type_text_fast,
-)
-
-MAGPIE_CHAT_URL = "http://127.0.0.1:3425/v1/chat/completions"
+MAGPIE_CHAT_URL = os.environ.get("SKYDIVE_API_URL", "http://127.0.0.1:3425/v1/chat/completions")
 
 VISION_MODELS: dict[str, str] = {
     "fast": "google/models/gemini-4-hydrogen",
@@ -65,6 +57,7 @@ _KEY_ALIASES: dict[str, str] = {
     "ctrl": "ctrl",
     "control": "ctrl",
     "alt": "alt",
+    "option": "alt",
     "shift": "shift",
     "super": "super",
     "meta": "super",
@@ -104,7 +97,7 @@ def _clean_say(text: str) -> str:
 
 
 def _normalize_key_combo(act_or_raw: dict[str, Any] | str) -> str:
-    """Normalize combo/key/keys fields or string into an xdotool key specification."""
+    """Normalize combo/key/keys fields or string into canonical key specification."""
     if isinstance(act_or_raw, str):
         raw: Any = act_or_raw
     else:
@@ -125,44 +118,8 @@ def _normalize_key_combo(act_or_raw: dict[str, Any] | str) -> str:
 
 
 def capture_active_monitor_jpeg(max_width: int = 1280, quality: int = 72) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
-    """Capture the monitor containing the top target window (fallback: pointer / primary) at C speed (~50ms)."""
-    display = Gdk.Display.get_default()
-    root = Gdk.get_default_root_window()
-    if display is None or root is None:
-        raise RuntimeError("X11 Display 不可用")
-
-    mon = None
-    top = get_top_target_window()
-    if top is not None:
-        _, tx, ty, tw, th = top
-        mon = display.get_monitor_at_point(tx + tw // 2, ty + th // 2)
-    if mon is None:
-        seat = display.get_default_seat()
-        if seat:
-            ptr = seat.get_pointer()
-            if ptr:
-                _, px, py = ptr.get_position()
-                mon = display.get_monitor_at_point(px, py)
-    if mon is None:
-        mon = display.get_primary_monitor() or display.get_monitor(0)
-
-    geo = mon.get_geometry()
-    pb = Gdk.pixbuf_get_from_window(root, geo.x, geo.y, geo.width, geo.height)
-    if pb is None:
-        raise RuntimeError("截屏失败")
-
-    if geo.width > max_width:
-        scale = max_width / float(geo.width)
-        w2 = max_width
-        h2 = max(1, int(round(geo.height * scale)))
-        pb = pb.scale_simple(w2, h2, 2)  # INTERP_BILINEAR
-    else:
-        w2, h2 = geo.width, geo.height
-
-    ok, jpg = pb.save_to_bufferv("jpeg", ["quality"], [str(quality)])
-    if not ok:
-        raise RuntimeError("JPEG 编码失败")
-    return bytes(jpg), (geo.x, geo.y, geo.width, geo.height), (w2, h2)
+    """Capture the monitor containing the top target window (fallback: pointer / primary)."""
+    return get_backend().capture_monitor_jpeg(monitor=None, max_width=max_width, quality=quality)
 
 
 def _parse_command_line(line: str) -> tuple[str, dict[str, Any]] | None:
@@ -170,7 +127,6 @@ def _parse_command_line(line: str) -> tuple[str, dict[str, Any]] | None:
     s = _XML_BLOCK_RE.sub("", line).strip()
     if not s or s.startswith("```") or s.startswith("#"):
         return None
-    # Strip optional list numbering like "1. click 300 60"
     s = re.sub(r"^\d+[.)]\s*", "", s).strip()
     if not s:
         return None
@@ -246,7 +202,8 @@ def _execute_one(
     geo: tuple[int, int, int, int],
     img_size: tuple[int, int],
 ) -> bool:
-    """Execute one single action dictionary immediately on X11. Returns True if acted."""
+    """Execute one single action dictionary immediately on the current OS. Returns True if acted."""
+    backend = get_backend()
     gx, gy, gw, gh = geo
     iw, ih = img_size
 
@@ -260,55 +217,47 @@ def _execute_one(
     op = str(act.get("op", "")).lower().strip()
     if op == "click":
         sx, sy = map_xy(act)
-        _run_xdotool("mousemove", str(sx), str(sy))
-        time.sleep(0.02)
-        _run_xdotool("click", "1")
+        backend.click(sx, sy, "left")
         time.sleep(0.14)
         return True
     if op == "double_click":
         sx, sy = map_xy(act)
-        _run_xdotool("mousemove", str(sx), str(sy))
-        time.sleep(0.02)
-        _run_xdotool("click", "--repeat", "2", "--delay", "60", "1")
+        backend.click(sx, sy, "double")
         time.sleep(0.14)
         return True
     if op == "right_click":
         sx, sy = map_xy(act)
-        _run_xdotool("mousemove", str(sx), str(sy))
-        time.sleep(0.02)
-        _run_xdotool("click", "3")
+        backend.click(sx, sy, "right")
         time.sleep(0.12)
         return True
     if op == "type":
         txt = str(act.get("text", ""))
         if txt:
-            type_text_fast(txt)
+            backend.type_text(txt)
             time.sleep(0.05)
             return True
     elif op == "key":
         combo = _normalize_key_combo(act)
         if combo:
-            ensure_target_window_focused()
-            _run_xdotool("key", "--clearmodifiers", combo)
+            backend.ensure_target_window_focused()
+            backend.send_key(combo)
             time.sleep(0.05)
             return True
     elif op == "scroll":
         dy = int(act.get("dy", 5))
+        direction = "down" if dy >= 0 else "up"
+        reps = max(1, min(15, abs(dy)))
         if "x" in act and "y" in act:
             sx, sy = map_xy(act)
-            _run_xdotool("mousemove", str(sx), str(sy))
-            time.sleep(0.02)
+            backend.scroll(direction, steps=reps, x=sx, y=sy)
         else:
-            ensure_pointer_in_target_window()
-        btn = "5" if dy >= 0 else "4"
-        reps = max(1, min(15, abs(dy)))
-        _run_xdotool("click", "--repeat", str(reps), "--delay", "18", btn)
+            backend.scroll(direction, steps=reps)
         time.sleep(0.05)
         return True
     elif op == "url":
         url = str(act.get("url", "")).strip()
         if url.startswith(("http://", "https://")):
-            _open_url_and_raise_browser(url)
+            backend.open_url(url)
             time.sleep(0.08)
             return True
     elif op == "wait":
@@ -344,11 +293,11 @@ def stream_and_execute_visual(
     on_delegate: Callable[[], None] | None = None,
     on_ignore: Callable[[], None] | None = None,
 ) -> tuple[str, int, str]:
-    """Stream commands line-by-line from Magpie and execute each action the instant its line finishes.
-
-    Returns (say_text, actions_executed, status) where status is "ok" | "ignored" | "deferred".
-    """
-    model = VISION_MODELS.get(profile, VISION_MODELS["fast"])
+    """Stream commands line-by-line from an OpenAI-compatible Vision API and execute each action immediately."""
+    api_url = os.environ.get("SKYDIVE_API_URL", MAGPIE_CHAT_URL)
+    api_key = os.environ.get("SKYDIVE_API_KEY", "").strip()
+    model_override = os.environ.get("SKYDIVE_VISION_MODEL", "").strip()
+    model = model_override or VISION_MODELS.get(profile, VISION_MODELS["fast"])
     b64 = base64.b64encode(jpg_bytes).decode("ascii")
 
     if not allow_ignore:
@@ -368,7 +317,8 @@ def stream_and_execute_visual(
         )
 
     sys_prompt = (
-        "你是极速桌面操控引擎 SkyDive。截图坐标系为归一化 0~1000（x: 0左到1000右, y: 0上到1000下）。\n"
+        f"你是极速桌面操控引擎 SkyDive（当前系统：{get_backend().platform_name}）。"
+        "截图坐标系为归一化 0~1000（x: 0左到1000右, y: 0上到1000下）。\n"
         "忽略右下角 SkyDive 自身悬浮窗。严禁输出 JSON、XML、代码块或多余解释。\n"
         + filter_block
         + "每行只输出一条极简指令：\n"
@@ -409,7 +359,7 @@ def stream_and_execute_visual(
         "max_tokens": 1536,
         "temperature": 0,
     }
-    if "gemini" in model:
+    if "gemini" in model and not model_override:
         payload["reasoning_effort"] = "none"
 
     dangerous_task = any(h in task for h in _DANGEROUS_HINTS)
@@ -423,7 +373,6 @@ def stream_and_execute_visual(
     ignored = False
 
     def handle_line(raw_line: str) -> bool:
-        """Process one complete line. Return False to abort stream early."""
         nonlocal confirm_mode, confirm_reason, acted, delegated, ignored
         parsed = _parse_command_line(raw_line)
         if parsed is None:
@@ -471,16 +420,16 @@ def stream_and_execute_visual(
         return True
 
     raw_bytes = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
     last_err: Exception | None = None
 
     for attempt in range(2):
         buf = ""
         last_err = None
-        req = urllib.request.Request(
-            MAGPIE_CHAT_URL,
-            data=raw_bytes,
-            headers={"Content-Type": "application/json"},
-        )
+        req = urllib.request.Request(api_url, data=raw_bytes, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=16) as resp:
                 for raw in resp:
@@ -517,7 +466,7 @@ def stream_and_execute_visual(
         break
 
     if last_err is not None and acted == 0 and not say_parts and not buffered_actions and not ignored and not delegated:
-        raise RuntimeError("模型服务连接超时或不可用，请重试")
+        raise RuntimeError(f"模型服务连接超时或不可用 ({api_url}): {last_err}")
 
     if ignored:
         return ("", 0, "ignored")

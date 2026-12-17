@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""SkyDive MCP Server — Expose SkyDive desktop control to AI agents via MCP stdio (JSON-RPC 2.0).
+"""SkyDive MCP Server — Cross-platform (Windows / Linux / macOS) desktop control via MCP stdio (JSON-RPC 2.0).
 
 Reuses SkyDive's two-tier desktop control engine directly:
-- Tier 1 (<30ms): fast_actions (apps, sites, searches, scrolling, shortcuts, UTF-8 typing, AT-SPI2)
-- Tier 2 (~2s): fast_vision (GdkPixbuf active-monitor capture + streaming vision execution)
+- Tier 1 (<30ms): fast_actions (OS-native Win32/X11/Quartz apps, sites, searches, scrolling, shortcuts, UTF-8 typing, UIA/AT-SPI2/AX)
+- Tier 2 (~2s): fast_vision (active-monitor capture + streaming OpenAI-compatible vision execution)
 """
 
 from __future__ import annotations
@@ -11,39 +11,43 @@ from __future__ import annotations
 import base64
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-# CRITICAL: Isolate JSON-RPC stdout from GTK/GDK/AT-SPI C-level stdout warnings before importing gi!
-os.environ.setdefault("DISPLAY", ":0")
+# CRITICAL: Isolate JSON-RPC stdout from C-level / GTK / COM / library warnings before importing backends!
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("DISPLAY", ":0")
+
 _RPC_FD = os.dup(1)
 os.dup2(2, 1)
-_RPC_OUT = os.fdopen(_RPC_FD, "w", encoding="utf-8", buffering=1)
+_RPC_OUT = os.fdopen(_RPC_FD, "w", encoding="utf-8", newline="\n", buffering=1)
+
+# Ensure UTF-8 JSON-RPC input on Windows (where default console codepage may be GBK/cp936)
+if hasattr(sys.stdin, "reconfigure"):
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-import gi  # noqa: E402
-
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk  # noqa: E402
-
+from backends import get_backend  # noqa: E402
 import fast_actions  # noqa: E402
 import fast_vision  # noqa: E402
 
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "skydive-mcp", "version": "1.0.0"}
+SERVER_INFO = {"name": "skydive-mcp", "version": "2.0.0"}
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "desktop_command",
         "description": (
-            "Execute a natural-language desktop instruction via SkyDive's two-tier engine: "
-            "<30ms local X11/OS fast path (open/focus apps, URL/site search, scrolling, shortcuts, "
+            "Execute a natural-language desktop instruction via SkyDive's two-tier cross-platform engine: "
+            "<30ms local OS fast path (open/focus apps, URL/site search, scrolling, shortcuts, "
             "Claude Code terminal launch) with automatic fallback to streaming screen-aware AI control."
         ),
         "inputSchema": {
@@ -77,7 +81,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "desktop_screenshot",
         "description": (
             "Capture a live desktop screenshot (~50ms) and return the JPEG image plus display/window "
-            "geometry metadata (monitor coordinates, active window)."
+            "geometry metadata (monitor coordinates, active window, OS platform)."
         ),
         "inputSchema": {
             "type": "object",
@@ -108,7 +112,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "desktop_click",
         "description": (
             "Click at screen coordinates. By default x and y use 0..1000 normalized coordinates on the "
-            "target/active monitor (matching screenshots); set normalized=false for raw X11 desktop pixels."
+            "target/active monitor (matching screenshots); set normalized=false for raw desktop pixels."
         ),
         "inputSchema": {
             "type": "object",
@@ -191,7 +195,7 @@ TOOLS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["list", "focus", "open_url"]},
                 "target": {
                     "type": "string",
-                    "description": "Window ID / title / wm_class keyword for 'focus', or https:// URL for 'open_url'.",
+                    "description": "Window ID / title / app keyword for 'focus', or https:// URL for 'open_url'.",
                     "default": "",
                 },
             },
@@ -200,11 +204,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_click_element",
-        "description": "Click a UI button, tab, link, or menu item by visible accessible name via AT-SPI2 without needing coordinates (~40ms).",
+        "description": "Click a UI button, tab, link, or menu item by visible accessible name via OS accessibility API (Windows UIA / Linux AT-SPI2 / macOS AX) without needing coordinates.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Visible accessible name of the UI control (1..16 chars)."},
+                "name": {"type": "string", "description": "Visible accessible name of the UI control (1..32 chars)."},
             },
             "required": ["name"],
         },
@@ -216,78 +220,10 @@ def _text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-def _list_monitors() -> list[dict[str, Any]]:
-    display = Gdk.Display.get_default()
-    if display is None:
-        return []
-    out: list[dict[str, Any]] = []
-    for idx in range(display.get_n_monitors()):
-        mon = display.get_monitor(idx)
-        if mon is None:
-            continue
-        geo = mon.get_geometry()
-        out.append(
-            {
-                "index": idx,
-                "primary": bool(mon.is_primary()),
-                "x": geo.x,
-                "y": geo.y,
-                "width": geo.width,
-                "height": geo.height,
-            }
-        )
-    return out
-
-
-def _monitor_geo(monitor: int | None) -> tuple[int, int, int, int]:
-    display = Gdk.Display.get_default()
-    if display is None:
-        raise RuntimeError("X11 Display 不可用")
-    mon = None
-    if monitor is not None:
-        if monitor < 0 or monitor >= display.get_n_monitors():
-            raise ValueError(f"monitor 索引超出范围: {monitor}")
-        mon = display.get_monitor(monitor)
-    if mon is None:
-        top = fast_actions.get_top_target_window()
-        if top is not None:
-            _, tx, ty, tw, th = top
-            mon = display.get_monitor_at_point(tx + tw // 2, ty + th // 2)
-    if mon is None:
-        mon = display.get_primary_monitor() or display.get_monitor(0)
-    if mon is None:
-        raise RuntimeError("未检测到可用显示器")
-    geo = mon.get_geometry()
-    return (geo.x, geo.y, geo.width, geo.height)
-
-
-def _capture_monitor_jpeg(monitor: int | None, max_width: int, quality: int) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
-    if monitor is None:
-        return fast_vision.capture_active_monitor_jpeg(max_width=max_width, quality=quality)
-    root = Gdk.get_default_root_window()
-    if root is None:
-        raise RuntimeError("X11 Root Window 不可用")
-    gx, gy, gw, gh = _monitor_geo(monitor)
-    pb = Gdk.pixbuf_get_from_window(root, gx, gy, gw, gh)
-    if pb is None:
-        raise RuntimeError("截屏失败")
-    if gw > max_width:
-        scale = max_width / float(gw)
-        w2 = max_width
-        h2 = max(1, int(round(gh * scale)))
-        pb = pb.scale_simple(w2, h2, 2)
-    else:
-        w2, h2 = gw, gh
-    ok, jpg = pb.save_to_bufferv("jpeg", ["quality"], [str(quality)])
-    if not ok:
-        raise RuntimeError("JPEG 编码失败")
-    return bytes(jpg), (gx, gy, gw, gh), (w2, h2)
-
-
 def _map_point(x: float, y: float, normalized: bool, monitor: int | None) -> tuple[int, int]:
     if not normalized:
         return int(round(x)), int(round(y))
-    gx, gy, gw, gh = _monitor_geo(monitor)
+    gx, gy, gw, gh = get_backend().get_monitor_geo(monitor)
     nx = max(0.0, min(1000.0, float(x)))
     ny = max(0.0, min(1000.0, float(y)))
     sx = int(round(gx + (nx / 1000.0) * gw))
@@ -312,6 +248,7 @@ def _handle_desktop_command(args: dict[str, Any]) -> dict[str, Any]:
             json.dumps(
                 {
                     "tier": "fast_local",
+                    "platform": get_backend().platform_name,
                     "kind": fast.kind,
                     "feedback": fast.feedback,
                     "elapsed_ms": ms,
@@ -412,15 +349,17 @@ def _handle_desktop_command(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_desktop_screenshot(args: dict[str, Any]) -> dict[str, Any]:
+    backend = get_backend()
     mon_raw = args.get("monitor")
     monitor = int(mon_raw) if mon_raw is not None else None
     max_width = max(320, min(2560, int(args.get("max_width", 1280))))
     quality = max(20, min(95, int(args.get("quality", 75))))
 
-    jpg, geo, img_size = _capture_monitor_jpeg(monitor, max_width, quality)
+    jpg, geo, img_size = backend.capture_monitor_jpeg(monitor, max_width, quality)
     b64 = base64.b64encode(jpg).decode("ascii")
-    top = fast_actions.get_top_target_window()
+    top = backend.get_top_target_window()
     meta = {
+        "platform": backend.platform_name,
         "monitor_geo": {"x": geo[0], "y": geo[1], "width": geo[2], "height": geo[3]},
         "image_size": {"width": img_size[0], "height": img_size[1]},
         "coordinate_system": "0..1000 normalized on this monitor_geo",
@@ -429,7 +368,7 @@ def _handle_desktop_screenshot(args: dict[str, Any]) -> dict[str, Any]:
             if top is not None
             else None
         ),
-        "monitors": _list_monitors(),
+        "monitors": [m.to_dict() for m in backend.list_monitors()],
     }
     return {
         "content": [
@@ -454,16 +393,8 @@ def _handle_desktop_click(args: dict[str, Any]) -> dict[str, Any]:
         return _text_result(f"不支持的按键类型: {button}", is_error=True)
 
     sx, sy = _map_point(x, y, normalized, monitor)
-    ok_move = fast_actions._run_xdotool("mousemove", str(sx), str(sy))
-    time.sleep(0.02)
-    if button == "left":
-        ok_click = fast_actions._run_xdotool("click", "1")
-    elif button == "double":
-        ok_click = fast_actions._run_xdotool("click", "--repeat", "2", "--delay", "60", "1")
-    else:
-        ok_click = fast_actions._run_xdotool("click", "3")
-
-    if not (ok_move and ok_click):
+    ok = get_backend().click(sx, sy, button)
+    if not ok:
         return _text_result(f"点击执行失败: ({sx}, {sy})", is_error=True)
     return _text_result(json.dumps({"clicked": button, "x_px": sx, "y_px": sy}, ensure_ascii=False))
 
@@ -473,10 +404,13 @@ def _handle_desktop_type(args: dict[str, Any]) -> dict[str, Any]:
     if not text:
         return _text_result("text 不能为空", is_error=True)
     press_enter = bool(args.get("press_enter", False))
-    fast_actions.type_text_fast(text)
+    backend = get_backend()
+    ok = backend.type_text(text)
+    if not ok:
+        return _text_result("文本输入失败", is_error=True)
     if press_enter:
         time.sleep(0.05)
-        fast_actions._run_xdotool("key", "--clearmodifiers", "Return")
+        backend.send_key("Return")
     return _text_result(json.dumps({"typed": text, "press_enter": press_enter}, ensure_ascii=False))
 
 
@@ -487,8 +421,9 @@ def _handle_desktop_key(args: dict[str, Any]) -> dict[str, Any]:
     norm = fast_vision._normalize_key_combo(combo)
     if not norm:
         return _text_result(f"无效按键组合: {combo}", is_error=True)
-    fast_actions.ensure_target_window_focused()
-    ok = fast_actions._run_xdotool("key", "--clearmodifiers", norm)
+    backend = get_backend()
+    backend.ensure_target_window_focused()
+    ok = backend.send_key(norm)
     if not ok:
         return _text_result(f"按键发送失败: {norm}", is_error=True)
     return _text_result(json.dumps({"key": norm}, ensure_ascii=False))
@@ -502,73 +437,40 @@ def _handle_desktop_scroll(args: dict[str, Any]) -> dict[str, Any]:
     mon_raw = args.get("monitor")
     monitor = int(mon_raw) if mon_raw is not None else None
 
+    sx: int | None = None
+    sy: int | None = None
     if args.get("x") is not None and args.get("y") is not None:
         sx, sy = _map_point(float(args["x"]), float(args["y"]), True, monitor)
-        fast_actions._run_xdotool("mousemove", str(sx), str(sy))
-        time.sleep(0.02)
-    else:
-        fast_actions.ensure_pointer_in_target_window()
 
-    btn = "5" if direction == "down" else "4"
-    ok = fast_actions._run_xdotool("click", "--repeat", str(steps), "--delay", "18", btn)
+    ok = get_backend().scroll(direction, steps=steps, x=sx, y=sy)
     if not ok:
         return _text_result("滚动执行失败", is_error=True)
     return _text_result(json.dumps({"direction": direction, "steps": steps}, ensure_ascii=False))
 
 
 def _handle_desktop_windows(args: dict[str, Any]) -> dict[str, Any]:
+    backend = get_backend()
     action = str(args.get("action", "")).lower().strip()
     target = str(args.get("target", "")).strip()
 
     if action == "list":
-        active_int: int | None = None
-        try:
-            aw = subprocess.check_output(
-                ["xdotool", "getactivewindow"], text=True, stderr=subprocess.DEVNULL, timeout=0.3
-            ).strip()
-            if aw:
-                active_int = int(aw)
-        except Exception:
-            pass
-        windows: list[dict[str, Any]] = []
-        for wid, wclass, title in fast_actions._list_windows():
-            rect = fast_actions._get_window_rect(wid)
-            try:
-                is_active = active_int is not None and int(wid, 16) == active_int
-            except ValueError:
-                is_active = False
-            windows.append(
-                {
-                    "id": wid,
-                    "wm_class": wclass,
-                    "title": title,
-                    "rect": (
-                        {"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]}
-                        if rect is not None
-                        else None
-                    ),
-                    "is_active": is_active,
-                }
-            )
+        windows = [w.to_dict() for w in backend.list_windows()]
+        monitors = [m.to_dict() for m in backend.list_monitors()]
         return _text_result(
-            json.dumps({"windows": windows, "monitors": _list_monitors()}, ensure_ascii=False)
+            json.dumps(
+                {"platform": backend.platform_name, "windows": windows, "monitors": monitors},
+                ensure_ascii=False,
+            )
         )
 
     if action == "focus":
         if not target:
             return _text_result("focus 操作必须提供 target（窗口ID或名称关键词）", is_error=True)
         if target.lower().startswith("0x") or target.isdigit():
-            wid_arg = target if target.lower().startswith("0x") else hex(int(target))
-            res = subprocess.run(
-                ["wmctrl", "-ia", wid_arg],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1.0,
-            )
-            if res.returncode == 0:
-                return _text_result(json.dumps({"focused_id": wid_arg}, ensure_ascii=False))
-            return _text_result(f"未找到或无法激活窗口: {wid_arg}", is_error=True)
-        hit = fast_actions._activate_window_matching((target,))
+            if backend.focus_window_by_id(target):
+                return _text_result(json.dumps({"focused_id": target}, ensure_ascii=False))
+            return _text_result(f"未找到或无法激活窗口: {target}", is_error=True)
+        hit = backend.activate_window_matching((target,))
         if hit:
             return _text_result(json.dumps({"focused_title": hit}, ensure_ascii=False))
         return _text_result(f"未找到匹配窗口: {target}", is_error=True)
@@ -576,8 +478,9 @@ def _handle_desktop_windows(args: dict[str, Any]) -> dict[str, Any]:
     if action == "open_url":
         if not target.startswith(("http://", "https://")):
             return _text_result("open_url 需要 http:// 或 https:// 开头的网址", is_error=True)
-        fast_actions._open_url_and_raise_browser(target)
-        return _text_result(json.dumps({"opened_url": target}, ensure_ascii=False))
+        if backend.open_url(target):
+            return _text_result(json.dumps({"opened_url": target}, ensure_ascii=False))
+        return _text_result(f"打开网址失败: {target}", is_error=True)
 
     return _text_result(f"不支持的 action: {action}", is_error=True)
 
@@ -586,7 +489,7 @@ def _handle_desktop_click_element(args: dict[str, Any]) -> dict[str, Any]:
     name = str(args.get("name", "")).strip()
     if not name:
         return _text_result("name 不能为空", is_error=True)
-    clicked = fast_actions._try_atspi_click(name)
+    clicked = get_backend().click_element_by_name(name)
     if clicked:
         return _text_result(json.dumps({"clicked_element": clicked}, ensure_ascii=False))
     return _text_result(f"当前活动窗口未找到可见控件「{name}」", is_error=True)
@@ -671,6 +574,8 @@ def _dispatch_request(msg: dict[str, Any]) -> None:
 
 
 def main() -> int:
+    # Warm up backend (e.g. Windows DPI awareness) before serving requests
+    get_backend()
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:

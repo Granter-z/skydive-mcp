@@ -7,3 +7,7 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+.venv/
+*.egg-info/
+dist/
+build/
