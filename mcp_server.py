@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""SkyDive MCP Server v4.0 — A11y-First, Revision-Guarded, Anti-Self-Sight Desktop Control MCP.
+"""SkyDive MCP Server v4.1 — A11y-First Desktop Control + Live Skydive HUD (Glow Border, Brush & Subtitles).
 
-Aligned with the Skydive Cross-Platform MCP Engineering Blueprint:
-- Compact 5-Tool Contract (tiny context overhead, zero API keys, driven by any Agent's own model):
-  1. `desktop_observe`: Single-IPC native A11y tree + semantic diff (`a11y_diff`, ~30ms, ZERO image tokens),
-     optional `hybrid` (A11y + JPEG + Set-of-Mark `[e1..eN]`), and `vision_zoom` (local region crop).
-     Mints monotonic `revision_id` and masks password fields + Spotlighting untrusted text delimiters.
-  2. `desktop_act`: Atomic single or batched actions guarded by `revision_id` race-check, Win32
-     `WindowFromPoint` pre-delivery occlusion check, deterministic high-risk `input_required` gate,
-     and automatic post-action verification (`verify_after="a11y_diff" | "pixel" | "hybrid" | "none"`).
-  3. `desktop_overlay`: Native click-through topmost screen annotations (circle/rect/arrow/toast, or by `ref`)
-     excluded from screen capture via Win32 `WDA_EXCLUDEFROMCAPTURE` (zero self-sight loop!).
-  4. `desktop_app_control`: Window lifecycle (`list`/`launch`/`focus`/`minimize`/`maximize`/`restore`/`close`/
-     `move_resize`/`open_url`) + session-level app access policy (`allow_apps`/`block_apps`/`click_only_apps`).
-  5. `desktop_emergency_stop`: Highest-priority abort — cancels batches, invalidates revisions, releases
-     held keys/buttons, and clears all overlays.
+Zero API Key / Zero External LLM Calls — driven directly by ANY calling Agent's own default model:
+1. `desktop_observe`: 32ms single-IPC native A11y diff (`a11y_diff`, zero image tokens), `hybrid` (A11y + JPEG + SoM),
+   and `vision_zoom` (local high-res crop). Auto-redacts passwords + Spotlighting delimiters.
+2. `desktop_act`: Atomic revision-guarded execution with Win32 `WindowFromPoint` occlusion checks, high-risk
+   `input_required` gate, and automatic post-action `a11y_diff` verification in the same turn.
+3. `desktop_draw`: Expressive anti-aliased Screen Brush canvas (`path`, `curve`, `star`, `heart`, `sparkle`,
+   `callout`, `spotlight`, `circle`, `rect`, `rounded_rect`, `arrow`, `line`, `check`, `cross`, `label`)
+   with neon glow, `ref` element targeting, `append`/`undo`/`clear`, invisible to AI screenshots (`WDA_EXCLUDEFROMCAPTURE`).
+4. `desktop_subtitle`: Cinema-grade floating screen subtitles (`text`, `subtext`, `speaker`, `position`,
+   `font_size`, `accent`, `ttl_ms`, `clear`) for visual answers & live narration.
+5. `desktop_indicator`: Animated neon rainbow screen border + top-center frosted SkyDive status pill
+   (`style='both'|'border'|'badge'|'off'`), auto-illuminated whenever MCP tools are actively operating.
+6. `desktop_app_control`: Window lifecycle (`list`/`launch`/`focus`/`minimize`/`maximize`/`restore`/`close`/
+   `move_resize`/`open_url`) + session access policy.
+7. `desktop_emergency_stop`: Highest-priority kill switch — cancels batches, invalidates revisions, releases
+   stuck keys, and clears all HUD layers immediately.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ from desktop_state import get_state  # noqa: E402
 import fast_actions  # noqa: E402
 
 SUPPORTED_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "skydive-mcp", "version": "4.0.0"}
+SERVER_INFO = {"name": "skydive-mcp", "version": "4.1.0"}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -67,36 +69,17 @@ TOOLS: list[dict[str, Any]] = [
             "FASTEST DEFAULT (`mode='a11y_diff'`): reads the native Accessibility Tree in ~30ms via single-IPC "
             "and returns an ultra-compact text list or semantic DIFF vs `last_revision` (ZERO image tokens, "
             "automatic password redaction, Spotlighting untrusted-data delimiters). "
-            "Use `mode='hybrid'` (A11y + JPEG + optional Set-of-Mark `annotate=true`) or `mode='vision_zoom'` "
-            "(high-res crop of `region={x,y,width,height}` in 0..1000) ONLY for Canvas/games/opaque visuals."
+            "Use `mode='hybrid'` or `mode='vision_zoom'` ONLY for Canvas/games/opaque visuals."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {
-                    "type": "string",
-                    "enum": ["a11y_diff", "hybrid", "vision_zoom"],
-                    "description": "Perception mode (default: 'a11y_diff' — fastest, text-only, zero vision tokens).",
-                    "default": "a11y_diff",
-                },
-                "target_app": {
-                    "type": "string",
-                    "description": "Optional window ID (0x...) or app/title keyword to focus & observe.",
-                    "default": "",
-                },
-                "last_revision": {
-                    "type": "string",
-                    "description": "Previous `revision_id` to compute a compact A11y diff against.",
-                    "default": "",
-                },
-                "query": {
-                    "type": "string",
-                    "description": "Optional case-insensitive substring filter on control names.",
-                    "default": "",
-                },
+                "mode": {"type": "string", "enum": ["a11y_diff", "hybrid", "vision_zoom"], "default": "a11y_diff"},
+                "target_app": {"type": "string", "default": ""},
+                "last_revision": {"type": "string", "default": ""},
+                "query": {"type": "string", "default": ""},
                 "region": {
                     "type": "object",
-                    "description": "Normalized 0..1000 crop box `{x, y, width, height}` for mode='vision_zoom'.",
                     "properties": {
                         "x": {"type": "number"},
                         "y": {"type": "number"},
@@ -104,11 +87,7 @@ TOOLS: list[dict[str, Any]] = [
                         "height": {"type": "number"},
                     },
                 },
-                "annotate": {
-                    "type": "boolean",
-                    "description": "Overlay numbered Set-of-Mark `[e1..eN]` boxes on image when mode='hybrid' (default: false).",
-                    "default": False,
-                },
+                "annotate": {"type": "boolean", "default": False},
                 "include_text": {"type": "boolean", "default": False},
                 "max_elements": {"type": "integer", "default": 90, "minimum": 1, "maximum": 250},
                 "monitor": {"type": "integer", "minimum": 0},
@@ -123,18 +102,15 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute one or an atomic batch of desktop actions guarded by `revision_id` anti-race checks, "
             "pre-delivery Win32 occlusion checks (`WindowFromPoint`), deterministic high-risk confirmation gates, "
-            "and automatic post-action verification (`verify_after='a11y_diff'` returns the compact A11y diff + "
-            "new `revision_id` in the SAME turn — zero extra observe round-trips!). "
-            "Action ops: 'click_element' (by ref or name, PREFERRED), 'click', 'drag', 'type' (batched Unicode "
-            "keystrokes or clipboard), 'key', 'scroll' (4-way), 'wait' (screen_change/screen_stable/window/element/delay), "
-            "'clipboard' (get/set), 'command' (<15ms local macro)."
+            "auto execution indicator illumination, and automatic post-action verification (`verify_after='a11y_diff'`). "
+            "Action ops: 'click_element' (by ref or name, PREFERRED), 'click', 'drag', 'type', 'key', 'scroll', "
+            "'wait', 'clipboard', 'command'."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "actions": {
                     "type": "array",
-                    "description": "Ordered list of 1..40 action objects, each with `op` and op-specific fields.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -158,65 +134,95 @@ TOOLS: list[dict[str, Any]] = [
                     "minItems": 1,
                     "maxItems": 40,
                 },
-                "revision_id": {
-                    "type": "string",
-                    "description": "Revision handle from `desktop_observe` to prevent stale/race clicks.",
-                    "default": "",
-                },
-                "target_app": {
-                    "type": "string",
-                    "description": "Optional window ID (0x...) or app/title keyword to lock focus onto.",
-                    "default": "",
-                },
-                "coord_space": {
-                    "type": "string",
-                    "enum": ["window", "monitor"],
-                    "description": "Coordinate space for normalized 0..1000 points (default: 'window' when target window is active, else 'monitor').",
-                    "default": "window",
-                },
-                "check_occlusion": {
-                    "type": "boolean",
-                    "description": "Run pre-delivery occlusion check via WindowFromPoint before clicks (default: true).",
-                    "default": True,
-                },
-                "verify_after": {
-                    "type": "string",
-                    "enum": ["a11y_diff", "pixel", "hybrid", "none"],
-                    "description": "Automatic post-action verification returned in this same response (default: 'a11y_diff').",
-                    "default": "a11y_diff",
-                },
+                "revision_id": {"type": "string", "default": ""},
+                "target_app": {"type": "string", "default": ""},
+                "coord_space": {"type": "string", "enum": ["window", "monitor"], "default": "window"},
+                "check_occlusion": {"type": "boolean", "default": True},
+                "verify_after": {"type": "string", "enum": ["a11y_diff", "pixel", "hybrid", "none"], "default": "a11y_diff"},
                 "settle_ms": {"type": "integer", "default": 80, "minimum": 0, "maximum": 3000},
                 "stop_on_error": {"type": "boolean", "default": True},
-                "confirm_dangerous": {
-                    "type": "boolean",
-                    "description": "Explicit user approval for high-risk actions flagged with `input_required` (default: false).",
-                    "default": False,
-                },
+                "confirm_dangerous": {"type": "boolean", "default": False},
+                "status_label": {"type": "string", "description": "Optional custom label shown in the top SkyDive indicator pill during execution.", "default": ""},
             },
             "required": ["actions"],
         },
     },
     {
-        "name": "desktop_overlay",
+        "name": "desktop_draw",
         "description": (
-            "Draw Skydive-style click-through visual annotations (circle, rect, arrow, toast) directly on the user's "
-            "physical screen without stealing focus. Excluded from screen capture via Win32 WDA_EXCLUDEFROMCAPTURE "
-            "so the AI never sees its own overlay. Pass `ref` (e.g. 'e4') on any shape to highlight an element directly."
+            "Screen Brush Tool (32-bit anti-aliased neon HUD, click-through & invisible to AI captures via "
+            "WDA_EXCLUDEFROMCAPTURE). Draw explanatory annotations for audiences OR beautiful artwork directly "
+            "on screen! Supported shape types: 'circle', 'rect', 'rounded_rect', 'arrow', 'line', 'path' "
+            "(polyline), 'curve' (smooth spline), 'star', 'heart', 'sparkle', 'check', 'cross', 'callout' "
+            "(speech bubble pointing to a coordinate/ref with text), 'spotlight' (dim rest of screen except "
+            "bright cutout around target), 'label'/'toast'. Supports `ref` (e.g. 'e8'), `glow`, `fill`, "
+            "`append=true` (layer strokes), `undo=true`, `clear=true`, and `ttl_ms` (0 = stay until cleared)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "shapes": {
                     "type": "array",
-                    "description": "Shapes to draw: {type: 'circle'|'rect'|'arrow'|'toast', ref?, x?, y?, x2?, y2?, width?, height?, radius?, text?, color?}.",
+                    "description": (
+                        "Shapes to draw. Coordinates default to 0..1000 normalized on the monitor (or window if target_app is set). "
+                        "Fields: type, ref?, x?, y?, x2?, y2?, width?, height?, radius?, points? ([[x,y],...]), "
+                        "text?, color? (cyan/red/pink/purple/yellow/green/gold/white/#RRGGBB), fill?, fill_alpha?, "
+                        "thickness?, alpha?, glow? (default true), closed?, points_count?, dim_alpha?."
+                    ),
                     "items": {"type": "object"},
                     "default": [],
                 },
-                "ttl_ms": {"type": "integer", "default": 4000, "minimum": 100, "maximum": 60000},
-                "clear": {"type": "boolean", "description": "Clear all active overlays immediately.", "default": False},
-                "target_app": {"type": "string", "default": ""},
-                "coord_space": {"type": "string", "enum": ["window", "monitor"], "default": "window"},
+                "append": {"type": "boolean", "description": "Keep previous strokes and add new ones (default: false).", "default": False},
+                "undo": {"type": "boolean", "description": "Remove the last drawn stroke.", "default": False},
+                "clear": {"type": "boolean", "description": "Clear the entire brush canvas.", "default": False},
+                "ttl_ms": {"type": "integer", "description": "Auto-clear delay in ms (0 = keep until cleared; default: 6000).", "default": 6000, "minimum": 0, "maximum": 120000},
+                "target_app": {"type": "string", "description": "Optional window ID or keyword when using window coordinates.", "default": ""},
+                "coord_space": {"type": "string", "enum": ["monitor", "window"], "default": "monitor"},
                 "normalized": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "desktop_subtitle",
+        "description": (
+            "Live Cinema Subtitle Bar on screen (click-through frosted dark-glass pill, invisible to AI captures "
+            "via WDA_EXCLUDEFROMCAPTURE). Use this to answer the user visually on screen, narrate what you are "
+            "doing step-by-step, or pair with future voice playback."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Main subtitle text (Chinese/English, auto word-wrapped).", "default": ""},
+                "subtext": {"type": "string", "description": "Optional secondary line (translation, step hint, progress).", "default": ""},
+                "speaker": {"type": "string", "description": "Speaker badge label (default: 'SkyDive'; set '' to hide).", "default": "SkyDive"},
+                "position": {"type": "string", "enum": ["bottom", "top", "center"], "default": "bottom"},
+                "font_size": {"type": "integer", "default": 26, "minimum": 16, "maximum": 56},
+                "accent": {"type": "string", "description": "Accent color (cyan/purple/pink/green/amber/gold/#RRGGBB).", "default": "cyan"},
+                "ttl_ms": {"type": "integer", "description": "Auto-hide delay in ms (0 = keep until updated/cleared; default: 6500).", "default": 6500, "minimum": 0, "maximum": 120000},
+                "clear": {"type": "boolean", "description": "Hide the subtitle bar immediately.", "default": False},
+            },
+        },
+    },
+    {
+        "name": "desktop_indicator",
+        "description": (
+            "Control the SkyDive Execution Indicator HUD: an animated neon rainbow glow around the screen border "
+            "and/or a top-center frosted-glass SkyDive emblem pill showing live status. Automatically activates "
+            "whenever desktop_observe / desktop_act / desktop_app_control run, and is invisible to AI captures."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "style": {
+                    "type": "string",
+                    "enum": ["both", "border", "badge", "off"],
+                    "description": "'both' (rainbow border + top SkyDive pill), 'border' only, 'badge' only, or 'off'.",
+                },
+                "active": {"type": "boolean", "description": "Turn indicator on or off immediately."},
+                "status": {"type": "string", "description": "Live status label shown inside the top SkyDive pill."},
+                "accent": {"type": "string", "description": "Pill accent color (cyan/purple/pink/green/amber/#RRGGBB)."},
+                "auto_on_tool": {"type": "boolean", "description": "Automatically light up indicator during MCP tool calls (default: true)."},
+                "ttl_ms": {"type": "integer", "description": "Auto-hide timeout in ms (0 = stay on until turned off; default: 0).", "default": 0, "minimum": 0, "maximum": 120000},
             },
         },
     },
@@ -224,9 +230,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "desktop_app_control",
         "description": (
             "Manage desktop applications, windows, and session security policies: "
-            "'list' (all windows & monitors with is_minimized/is_maximized/pid), 'launch' (any app/exe/CLI/URI), "
-            "'focus', 'minimize', 'maximize', 'restore', 'close', 'move_resize', 'open_url', or 'policy' "
-            "(inspect/configure allow_apps, block_apps, click_only_apps)."
+            "'list', 'launch', 'focus', 'minimize', 'maximize', 'restore', 'close', 'move_resize', 'open_url', or 'policy'."
         ),
         "inputSchema": {
             "type": "object",
@@ -251,7 +255,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "desktop_emergency_stop",
         "description": (
             "Highest-priority instant kill switch: cancels in-flight desktop_act batches, invalidates all "
-            "prior revision_ids, releases stuck modifier keys/mouse buttons, and clears all screen overlays."
+            "prior revision_ids, releases stuck modifier keys/mouse buttons, and clears all HUD layers "
+            "(execution indicator, screen brush drawings, and subtitles)."
         ),
         "inputSchema": {
             "type": "object",
@@ -268,7 +273,6 @@ def _text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
 
 
 def _resolve_target_window(target_app: str) -> str | None:
-    """Resolve explicit window ID or app/title keyword to a concrete window ID."""
     t = target_app.strip()
     if not t:
         return None
@@ -334,6 +338,8 @@ def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
     annotate = bool(args.get("annotate", False))
     draw_cursor = bool(args.get("draw_cursor", False))
 
+    backend.pulse_indicator(f"正在感知屏幕 ({target_app or mode})")
+
     t0 = time.monotonic()
     wid = _resolve_target_window(target_app) if target_app else None
     if target_app and not wid:
@@ -358,7 +364,7 @@ def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
     snap = state.record_observation(win, geo, elems)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
-    text_tree, is_diff = state.format_a11y_output(snap, last_revision=last_revision, elapsed_ms=elapsed_ms)
+    text_tree, _ = state.format_a11y_output(snap, last_revision=last_revision, elapsed_ms=elapsed_ms)
 
     if mode == "a11y_diff":
         return _text_result(text_tree)
@@ -389,7 +395,6 @@ def _handle_desktop_observe(args: dict[str, Any]) -> dict[str, Any]:
         content.append({"type": "text", "text": f"{zoom_note}\n{text_tree}"})
         return {"content": content, "isError": False}
 
-    # mode == "hybrid"
     jpg, cap_geo, img_sz = backend.capture_monitor_jpeg(
         monitor,
         max_width,
@@ -494,8 +499,12 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
     settle_ms = max(0, min(3000, int(args.get("settle_ms", 80))))
     stop_on_error = bool(args.get("stop_on_error", True))
     confirm_dangerous = bool(args.get("confirm_dangerous", False))
+    status_label = str(args.get("status_label") or "").strip()
 
-    # Resolve target window (explicit target_app > snapshot's window > current top window)
+    first_op = str(actions[0].get("op", "act")) if isinstance(actions[0], dict) else "act"
+    ind_label = status_label or (f"正在执行 {len(actions)} 步操作 ({first_op})" if len(actions) > 1 else f"正在执行: {first_op}")
+    backend.pulse_indicator(ind_label)
+
     active_wid = _resolve_target_window(target_app) if target_app else None
     if target_app and not active_wid:
         return _text_result(f"未找到目标应用/窗口: {target_app}", is_error=True)
@@ -505,7 +514,6 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
         if backend.get_window_by_id(snap_ref.window_id) is not None:
             active_wid = snap_ref.window_id
 
-    # 1. Anti-Race Revision Guard (Section 1.4 & 2.3)
     top_now = backend.get_top_target_window()
     current_fg_id = top_now[0] if top_now else None
     rev_ok, rev_msg = state.validate_revision(revision_id, current_window_id=active_wid or current_fg_id)
@@ -523,7 +531,6 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
         if not allowed:
             return _text_result(reason, is_error=True)
 
-    # Capture pre-action visual signature for pixel verification
     pre_geo = (
         active_win_info.rect
         if (active_win_info and active_win_info.rect)
@@ -552,12 +559,10 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
         wm_cls = active_win_info.wm_class if active_win_info else ""
         w_title = active_win_info.title if active_win_info else ""
 
-        # Resolve target element for safety check if click_element
         resolved_elem = None
         if op == "click_element" and step.get("ref"):
             resolved_elem = state.resolve_ref(str(step["ref"]), revision_id)
 
-        # Deterministic Safety Gate (Section 2.5 -> MRTR input_required)
         safe_ok, safe_reason = state.check_action_safety(
             op,
             step,
@@ -598,38 +603,27 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
                 elem = resolved_elem if ref else None
                 if elem is None and ref:
                     detail = f"未找到引用控件 ref={ref}（请重新 desktop_observe）"
-                else:
-                    if elem is not None:
-                        rx, ry, rw, rh = elem.rect
-                        cx, cy = rx + rw // 2, ry + rh // 2
-                        if check_occ and active_wid:
-                            occ_ok, occ_reason = backend.check_occlusion(active_wid, cx, cy)
-                            if not occ_ok:
-                                detail = f"遮挡拦截: {occ_reason}"
-                            else:
-                                if act_kind == "set_value":
-                                    ok = backend.click(cx, cy, "left") and backend.send_key("ctrl+a") and backend.type_text(val, mode="auto")
-                                    detail = {"element": elem.name, "ref": elem.ref, "action": "set_value", "value": val}
-                                else:
-                                    btn_e = "double" if act_kind == "double" else ("right" if act_kind == "right" else ("hover" if act_kind == "hover" else "left"))
-                                    ok = backend.click(cx, cy, btn_e)
-                                    detail = {"element": elem.name, "role": elem.role, "ref": elem.ref, "action": act_kind, "px": [cx, cy]}
-                        else:
-                            if act_kind == "set_value":
-                                ok = backend.click(cx, cy, "left") and backend.send_key("ctrl+a") and backend.type_text(val, mode="auto")
-                                detail = {"element": elem.name, "ref": elem.ref, "action": "set_value", "value": val}
-                            else:
-                                btn_e = "double" if act_kind == "double" else ("right" if act_kind == "right" else ("hover" if act_kind == "hover" else "left"))
-                                ok = backend.click(cx, cy, btn_e)
-                                detail = {"element": elem.name, "role": elem.role, "ref": elem.ref, "action": act_kind, "px": [cx, cy]}
-                    elif name:
-                        hit = backend.interact_element(
-                            name=name, role=role, index=index, action=act_kind, value=val, window_id=active_wid
-                        )
-                        ok = hit is not None
-                        detail = hit or f"未找到可见控件「{name}」"
+                elif elem is not None:
+                    rx, ry, rw, rh = elem.rect
+                    cx, cy = rx + rw // 2, ry + rh // 2
+                    occ_ok, occ_reason = backend.check_occlusion(active_wid, cx, cy) if (check_occ and active_wid) else (True, "")
+                    if not occ_ok:
+                        detail = f"遮挡拦截: {occ_reason}"
+                    elif act_kind == "set_value":
+                        ok = backend.click(cx, cy, "left") and backend.send_key("ctrl+a") and backend.type_text(val, mode="auto")
+                        detail = {"element": elem.name, "ref": elem.ref, "action": "set_value", "value": val}
                     else:
-                        detail = "click_element 必须提供 ref 或 name"
+                        btn_e = "double" if act_kind == "double" else ("right" if act_kind == "right" else ("hover" if act_kind == "hover" else "left"))
+                        ok = backend.click(cx, cy, btn_e)
+                        detail = {"element": elem.name, "role": elem.role, "ref": elem.ref, "action": act_kind, "px": [cx, cy]}
+                elif name:
+                    hit = backend.interact_element(
+                        name=name, role=role, index=index, action=act_kind, value=val, window_id=active_wid
+                    )
+                    ok = hit is not None
+                    detail = hit or f"未找到可见控件「{name}」"
+                else:
+                    detail = "click_element 必须提供 ref 或 name"
 
             elif op == "click":
                 sx, sy = _map_point(
@@ -642,13 +636,9 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
                 )
                 btn = str(step.get("button", "left")).lower().strip()
                 mods = step.get("modifiers") if isinstance(step.get("modifiers"), list) else None
-                if check_occ and active_wid and btn != "hover":
-                    occ_ok, occ_reason = backend.check_occlusion(active_wid, sx, sy)
-                    if not occ_ok:
-                        detail = f"遮挡拦截: {occ_reason}"
-                    else:
-                        ok = backend.click(sx, sy, btn, modifiers=mods)
-                        detail = {"clicked": btn, "px": [sx, sy]}
+                occ_ok, occ_reason = backend.check_occlusion(active_wid, sx, sy) if (check_occ and active_wid and btn != "hover") else (True, "")
+                if not occ_ok:
+                    detail = f"遮挡拦截: {occ_reason}"
                 else:
                     ok = backend.click(sx, sy, btn, modifiers=mods)
                     detail = {"clicked": btn, "px": [sx, sy]}
@@ -659,18 +649,9 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
                 mon = int(step["monitor"]) if step.get("monitor") is not None else None
                 sx1, sy1 = _map_point(float(step["x1"]), float(step["y1"]), normalized=norm, coord_space=cs, monitor=mon, window_id=active_wid)
                 sx2, sy2 = _map_point(float(step["x2"]), float(step["y2"]), normalized=norm, coord_space=cs, monitor=mon, window_id=active_wid)
-                if check_occ and active_wid:
-                    occ_ok, occ_reason = backend.check_occlusion(active_wid, sx1, sy1)
-                    if not occ_ok:
-                        detail = f"拖拽起点被遮挡: {occ_reason}"
-                    else:
-                        ok = backend.drag(
-                            sx1, sy1, sx2, sy2,
-                            button=str(step.get("button", "left")).lower(),
-                            duration_ms=max(30, min(5000, int(step.get("duration_ms", 180)))),
-                            steps=max(2, min(200, int(step.get("steps", 16)))),
-                        )
-                        detail = {"dragged": [sx1, sy1, sx2, sy2]}
+                occ_ok, occ_reason = backend.check_occlusion(active_wid, sx1, sy1) if (check_occ and active_wid) else (True, "")
+                if not occ_ok:
+                    detail = f"拖拽起点被遮挡: {occ_reason}"
                 else:
                     ok = backend.drag(
                         sx1, sy1, sx2, sy2,
@@ -759,7 +740,6 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
 
     act_ms = int((time.monotonic() - t0) * 1000)
 
-    # 2. Automatic Post-Action Verification (Section 2.2)
     if settle_ms > 0 and verify_after != "none":
         time.sleep(settle_ms / 1000.0)
 
@@ -800,87 +780,159 @@ def _handle_desktop_act(args: dict[str, Any]) -> dict[str, Any]:
     return {"content": content, "isError": any_error}
 
 
-# ---- 3. desktop_overlay ----
+# ---- 3. desktop_draw (Screen Brush) ----
 
 
-def _handle_desktop_overlay(args: dict[str, Any]) -> dict[str, Any]:
+def _handle_desktop_draw(args: dict[str, Any]) -> dict[str, Any]:
     backend = get_backend()
     state = get_state()
 
     if bool(args.get("clear", False)):
-        return _text_result(json.dumps(backend.clear_overlay(), ensure_ascii=False))
+        return _text_result(json.dumps(backend.draw_screen([], clear=True), ensure_ascii=False))
+    if bool(args.get("undo", False)):
+        return _text_result(json.dumps(backend.draw_screen([], undo=True), ensure_ascii=False))
 
     raw_shapes = args.get("shapes")
     if not isinstance(raw_shapes, list) or not raw_shapes:
-        return _text_result("请提供 shapes 列表，或传 clear=true 清除覆层", is_error=True)
+        return _text_result("请提供 shapes 列表，或传 clear=true / undo=true", is_error=True)
 
     target_app = str(args.get("target_app") or "").strip()
     wid = _resolve_target_window(target_app) if target_app else None
-    coord_space = str(args.get("coord_space", "window")).lower().strip()
+    coord_space = str(args.get("coord_space", "window" if wid else "monitor")).lower().strip()
     normalized = bool(args.get("normalized", True))
-    ttl_ms = max(100, min(60000, int(args.get("ttl_ms", 4000))))
+    append = bool(args.get("append", False))
+    ttl_ms = max(0, min(120000, int(args.get("ttl_ms", 6000))))
 
-    resolved_shapes: list[dict[str, Any]] = []
+    gx, gy, gw, gh = _get_active_geo(coord_space, None, wid)
+    resolved: list[dict[str, Any]] = []
+
     for s in raw_shapes:
         if not isinstance(s, dict):
             continue
         stype = str(s.get("type", "circle")).lower().strip()
         item: dict[str, Any] = {
             "type": stype,
-            "color": str(s.get("color", "red")),
+            "color": s.get("color", "cyan"),
             "thickness": int(s.get("thickness", 4)),
+            "alpha": int(s.get("alpha", 245)),
+            "glow": bool(s.get("glow", True)),
         }
-        # Support direct element highlight by `ref` (e.g. ref="e4")
+        for opt_k in ("fill", "fill_alpha", "closed", "points_count", "inner_ratio", "dim_alpha", "font_size", "text"):
+            if opt_k in s and s[opt_k] is not None:
+                item[opt_k] = s[opt_k]
+
+        # Direct element targeting by `ref`
         if s.get("ref"):
             elem = state.resolve_ref(str(s["ref"]))
             if elem is not None:
                 rx, ry, rw, rh = elem.rect
-                if stype == "rect":
-                    item.update({"x": rx - 3, "y": ry - 3, "width": rw + 6, "height": rh + 6})
-                elif stype == "toast":
-                    item.update({"x": rx, "y": max(8, ry - 42), "text": str(s.get("text") or elem.name)})
+                cx, cy = rx + rw // 2, ry + rh // 2
+                if stype in ("rect", "rounded_rect"):
+                    item.update({"x": rx - 4, "y": ry - 4, "width": rw + 8, "height": rh + 8})
+                elif stype == "spotlight":
+                    item.update({"x": cx, "y": cy, "width": rw + 24, "height": rh + 24})
+                elif stype in ("callout", "label", "toast"):
+                    item.update({"x": cx, "y": ry, "text": str(s.get("text") or elem.name)})
                 else:
-                    item.update({"x": rx + rw // 2, "y": ry + rh // 2, "radius": max(24, min(rw, rh) // 2 + 8)})
-                resolved_shapes.append(item)
+                    item.update({"x": cx, "y": cy, "radius": int(s.get("radius", max(26, min(rw, rh) // 2 + 10)))})
+                resolved.append(item)
                 continue
 
+        # Multi-point freehand paths & smooth splines
+        if stype in ("path", "curve") and isinstance(s.get("points"), list):
+            mapped_pts = []
+            for p in s["points"]:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    px, py = _map_point(float(p[0]), float(p[1]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
+                    mapped_pts.append([px, py])
+            if len(mapped_pts) >= 2:
+                item["points"] = mapped_pts
+                resolved.append(item)
+            continue
+
         if "x" in s and "y" in s:
-            px, py = _map_point(
-                float(s["x"]), float(s["y"]),
-                normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid,
-            )
+            px, py = _map_point(float(s["x"]), float(s["y"]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
             item["x"] = px
             item["y"] = py
         else:
             continue
 
-        if stype == "circle":
-            item["radius"] = int(s.get("radius", 34))
-        elif stype == "rect":
-            if normalized and "width" in s and "height" in s:
-                _, _, gw, gh = _get_active_geo(coord_space, None, wid)
+        if "x2" in s and "y2" in s:
+            px2, py2 = _map_point(float(s["x2"]), float(s["y2"]), normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid)
+            item["x2"] = px2
+            item["y2"] = py2
+
+        if "width" in s and "height" in s:
+            if normalized:
                 item["width"] = int(round((float(s["width"]) / 1000.0) * gw))
                 item["height"] = int(round((float(s["height"]) / 1000.0) * gh))
             else:
-                item["width"] = int(s.get("width", 120))
-                item["height"] = int(s.get("height", 44))
-        elif stype == "arrow" and "x2" in s and "y2" in s:
-            px2, py2 = _map_point(
-                float(s["x2"]), float(s["y2"]),
-                normalized=normalized, coord_space=coord_space, monitor=None, window_id=wid,
-            )
-            item["x2"] = px2
-            item["y2"] = py2
-        elif stype == "toast":
-            item["text"] = str(s.get("text", ""))
+                item["width"] = int(s["width"])
+                item["height"] = int(s["height"])
 
-        resolved_shapes.append(item)
+        if "radius" in s:
+            item["radius"] = int(round((float(s["radius"]) / 1000.0) * min(gw, gh))) if (normalized and float(s["radius"]) <= 500 and stype in ("star", "heart", "spotlight") and bool(s.get("normalized_radius", False))) else int(s["radius"])
 
-    res = backend.show_overlay(resolved_shapes, ttl_ms=ttl_ms)
+        resolved.append(item)
+
+    res = backend.draw_screen(resolved, append=append, ttl_ms=ttl_ms)
     return _text_result(json.dumps(res, ensure_ascii=False), is_error=not res.get("ok", False))
 
 
-# ---- 4. desktop_app_control ----
+# ---- 4. desktop_subtitle ----
+
+
+def _handle_desktop_subtitle(args: dict[str, Any]) -> dict[str, Any]:
+    backend = get_backend()
+    clear = bool(args.get("clear", False))
+    text = str(args.get("text") or "")
+    subtext = str(args.get("subtext") or "")
+    speaker = str(args.get("speaker", "SkyDive"))
+    position = str(args.get("position", "bottom")).lower().strip()
+    font_size = max(16, min(56, int(args.get("font_size", 26))))
+    accent = str(args.get("accent", "cyan"))
+    ttl_ms = max(0, min(120000, int(args.get("ttl_ms", 6500))))
+
+    res = backend.show_subtitle(
+        text=text,
+        subtext=subtext,
+        speaker=speaker,
+        position=position,
+        font_size=font_size,
+        accent=accent,
+        ttl_ms=ttl_ms,
+        clear=clear,
+    )
+    return _text_result(json.dumps(res, ensure_ascii=False), is_error=not res.get("ok", False))
+
+
+# ---- 5. desktop_indicator ----
+
+
+def _handle_desktop_indicator(args: dict[str, Any]) -> dict[str, Any]:
+    backend = get_backend()
+    style = str(args["style"]).lower().strip() if "style" in args and args["style"] is not None else None
+    if style is not None and style not in ("both", "border", "badge", "off"):
+        return _text_result(f"不支持的 indicator style: {style}", is_error=True)
+
+    active = bool(args["active"]) if "active" in args and args["active"] is not None else None
+    status = str(args["status"]) if "status" in args and args["status"] is not None else None
+    accent = str(args["accent"]) if "accent" in args and args["accent"] is not None else None
+    auto_on_tool = bool(args["auto_on_tool"]) if "auto_on_tool" in args and args["auto_on_tool"] is not None else None
+    ttl_ms = max(0, min(120000, int(args.get("ttl_ms", 0))))
+
+    res = backend.configure_indicator(
+        style=style,
+        active=active,
+        status=status,
+        accent=accent,
+        auto_on_tool=auto_on_tool,
+        ttl_ms=ttl_ms,
+    )
+    return _text_result(json.dumps(res, ensure_ascii=False), is_error=not res.get("ok", False))
+
+
+# ---- 6. desktop_app_control ----
 
 
 def _handle_desktop_app_control(args: dict[str, Any]) -> dict[str, Any]:
@@ -888,6 +940,9 @@ def _handle_desktop_app_control(args: dict[str, Any]) -> dict[str, Any]:
     state = get_state()
     action = str(args.get("action", "")).lower().strip()
     target = str(args.get("target", "")).strip()
+
+    if action != "list" and action != "policy":
+        backend.pulse_indicator(f"窗口操控: {action} {target[:16]}")
 
     if action == "list":
         return _text_result(
@@ -975,7 +1030,7 @@ def _handle_desktop_app_control(args: dict[str, Any]) -> dict[str, Any]:
     return _text_result(f"不支持的 action: {action}", is_error=True)
 
 
-# ---- 5. desktop_emergency_stop ----
+# ---- 7. desktop_emergency_stop ----
 
 
 def _handle_desktop_emergency_stop(args: dict[str, Any]) -> dict[str, Any]:
@@ -992,7 +1047,7 @@ def _handle_desktop_emergency_stop(args: dict[str, Any]) -> dict[str, Any]:
                 "reason": reason,
                 "invalidated_before_revision": new_rev,
                 "modifiers_released": True,
-                "overlay_cleared": True,
+                "hud_cleared": True,
             },
             ensure_ascii=False,
         )
@@ -1002,7 +1057,9 @@ def _handle_desktop_emergency_stop(args: dict[str, Any]) -> dict[str, Any]:
 TOOL_HANDLERS = {
     "desktop_observe": _handle_desktop_observe,
     "desktop_act": _handle_desktop_act,
-    "desktop_overlay": _handle_desktop_overlay,
+    "desktop_draw": _handle_desktop_draw,
+    "desktop_subtitle": _handle_desktop_subtitle,
+    "desktop_indicator": _handle_desktop_indicator,
     "desktop_app_control": _handle_desktop_app_control,
     "desktop_emergency_stop": _handle_desktop_emergency_stop,
 }

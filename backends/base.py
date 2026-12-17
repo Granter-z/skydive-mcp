@@ -529,11 +529,55 @@ class DesktopBackend(ABC):
 
     def show_overlay(self, shapes: list[dict[str, Any]], ttl_ms: int = 4000) -> dict[str, Any]:
         """Render non-activating, capture-excluded visual guide shapes on screen."""
-        return {"ok": False, "error": f"当前平台 ({self.platform_name}) 暂未实现透明覆层渲染"}
+        return self.draw_screen(shapes, ttl_ms=ttl_ms)
 
     def clear_overlay(self) -> dict[str, Any]:
-        """Clear all active screen overlay annotations."""
+        """Clear all active screen HUD layers (indicator, brush, subtitles)."""
         return {"ok": True, "cleared": True}
+
+    def configure_indicator(
+        self,
+        *,
+        style: str | None = None,
+        active: bool | None = None,
+        status: str | None = None,
+        accent: str | None = None,
+        auto_on_tool: bool | None = None,
+        ttl_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Configure or toggle the active execution indicator (glow border / SkyDive top badge)."""
+        return {"ok": False, "error": f"当前平台 ({self.platform_name}) 暂未实现执行标识 HUD"}
+
+    def pulse_indicator(self, status_text: str, *, idle_hide_ms: int = 2600) -> None:
+        """Briefly illuminate the execution indicator during live MCP tool execution."""
+        return None
+
+    def draw_screen(
+        self,
+        shapes: list[dict[str, Any]],
+        *,
+        append: bool = False,
+        undo: bool = False,
+        clear: bool = False,
+        ttl_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Draw artistic or explanatory strokes on the transparent screen brush canvas."""
+        return {"ok": False, "error": f"当前平台 ({self.platform_name}) 暂未实现屏幕画笔"}
+
+    def show_subtitle(
+        self,
+        text: str = "",
+        *,
+        subtext: str = "",
+        speaker: str = "SkyDive",
+        position: str = "bottom",
+        font_size: int = 26,
+        accent: str = "cyan",
+        ttl_ms: int = 6000,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Render floating live subtitles on screen."""
+        return {"ok": False, "error": f"当前平台 ({self.platform_name}) 暂未实现屏幕字幕"}
 
     def release_all_modifiers(self) -> None:
         """Release any held modifier keys or mouse buttons on emergency stop."""

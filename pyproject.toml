@@ -1,7 +1,7 @@
 [project]
 name = "skydive-mcp"
-version = "4.0.0"
-description = "A11y-first, revision-guarded, anti-self-sight cross-platform desktop control MCP server"
+version = "4.1.0"
+description = "A11y-first, revision-guarded, anti-self-sight desktop control MCP server with Skydive HUD (glow border, screen brush, live subtitles)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

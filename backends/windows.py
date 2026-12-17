@@ -23,7 +23,7 @@ from typing import Any
 
 from . import capture_region_jpeg_mss
 from .base import DesktopBackend, MonitorInfo, UIElementInfo, WindowInfo, is_skydive_window
-from .win_overlay import get_windows_overlay
+from .win_overlay import get_windows_hud
 from .win_uia import check_point_occlusion, fast_inspect_hwnd
 
 # ---- Win32 constants ----
@@ -1236,10 +1236,61 @@ class WindowsBackend(DesktopBackend):
         return (occ.reachable, occ.reason)
 
     def show_overlay(self, shapes: list[dict[str, Any]], ttl_ms: int = 4000) -> dict[str, Any]:
-        return get_windows_overlay().show(shapes, ttl_ms=ttl_ms)
+        return get_windows_hud().draw_strokes(shapes, append=False, ttl_ms=ttl_ms)
 
     def clear_overlay(self) -> dict[str, Any]:
-        return get_windows_overlay().clear()
+        return get_windows_hud().clear_all()
+
+    def configure_indicator(
+        self,
+        *,
+        style: str | None = None,
+        active: bool | None = None,
+        status: str | None = None,
+        accent: str | None = None,
+        auto_on_tool: bool | None = None,
+        ttl_ms: int = 0,
+    ) -> dict[str, Any]:
+        return get_windows_hud().configure_indicator(
+            style=style, active=active, status=status, accent=accent, auto_on_tool=auto_on_tool, ttl_ms=ttl_ms
+        )
+
+    def pulse_indicator(self, status_text: str, *, idle_hide_ms: int = 2600) -> None:
+        get_windows_hud().pulse_indicator(status_text, idle_hide_ms=idle_hide_ms)
+
+    def draw_screen(
+        self,
+        shapes: list[dict[str, Any]],
+        *,
+        append: bool = False,
+        undo: bool = False,
+        clear: bool = False,
+        ttl_ms: int = 0,
+    ) -> dict[str, Any]:
+        return get_windows_hud().draw_strokes(shapes, append=append, undo=undo, clear=clear, ttl_ms=ttl_ms)
+
+    def show_subtitle(
+        self,
+        text: str = "",
+        *,
+        subtext: str = "",
+        speaker: str = "SkyDive",
+        position: str = "bottom",
+        font_size: int = 26,
+        accent: str = "cyan",
+        ttl_ms: int = 6000,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        return get_windows_hud().show_subtitle(
+            text=text,
+            subtext=subtext,
+            speaker=speaker,
+            position=position,
+            font_size=font_size,
+            accent=accent,
+            ttl_ms=ttl_ms,
+            clear=clear,
+        )
 
     def release_all_modifiers(self) -> None:
         self._send_inputs([
